@@ -1,5 +1,5 @@
 import { Resend } from 'resend';
-import { getRequestUser, escapeHtml } from '../../server/security';
+import { getRequestAdmin, escapeHtml } from '../../server/security';
 
 const resend = new Resend(process.env.RESEND_API_KEY);
 
@@ -8,9 +8,9 @@ export default async function handler(req, res) {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  const user = await getRequestUser(req);
-  if (!user) {
-    return res.status(401).json({ error: 'Not signed in', errorType: 'auth_error' });
+  const admin = await getRequestAdmin(req);
+  if (!admin) {
+    return res.status(401).json({ error: 'Not signed in as an admin', errorType: 'auth_error' });
   }
 
   try {

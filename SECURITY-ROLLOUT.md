@@ -21,14 +21,20 @@ Vercel deploys it. You'll now see an email + password sign-in screen. Sign in wi
 2. Paste all of `supabase/migrations/20261215000000_security_lockdown.sql` and click **Run**.
 3. The last result lists the storage policies. Anything other than the three "Team members ..." policies that allows `anon` or `public` to insert, update or delete should be removed in **Storage → Policies**.
 
+## 4b. Turn on accounts and roles
+Same as step 4, with `supabase/migrations/20261215010000_accounts_and_roles.sql`.
+Everyone who already has a login becomes an **admin**. From then on:
+- New people are invited on the **Team** page (email + role) before their login is created.
+  Supabase refuses to create a login for an email that hasn't been invited.
+- Roles: Admin, Shooter (photo + video), Photo editor, Video editor, Floor plan editor.
+  Only admins can open the main app for now; the other roles see a "coming soon" page until their dashboards are built.
+- **Switch off** on the Team page signs that person out everywhere and stops them signing back in. **Switch on** undoes it.
+
 ## 5. Check it worked
 - Signed in: projects load, you can upload a file, and "Send to Client" sends.
 - Open an old client download link in a private window: files still download.
 - Open the app in a private window without signing in: you only see the sign-in screen.
 
 ## Adding a team member later
-Create their account (step 1), then run in the SQL Editor:
-```sql
-INSERT INTO team_members (user_id)
-SELECT id FROM auth.users WHERE email = 'their@email.com';
-```
+1. In the app, open **Team** → enter their email, name and role → **Invite**.
+2. Supabase → **Authentication → Users → Add user → Create new user**: their email, a temporary password, tick **Auto Confirm User**. Send them the password and ask them to change it.

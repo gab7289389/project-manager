@@ -28,6 +28,62 @@ export const getAccessToken = async () => {
   return data.session?.access_token || null;
 };
 
+// =============================================
+// TEAM: accounts, roles, switching people off
+// =============================================
+
+export const ROLES = [
+  { id: 'admin', label: 'Admin' },
+  { id: 'shooter', label: 'Shooter (photo + video)' },
+  { id: 'photo_editor', label: 'Photo editor' },
+  { id: 'video_editor', label: 'Video editor' },
+  { id: 'floor_plan_editor', label: 'Floor plan editor' }
+];
+export const roleLabel = (id) => ROLES.find(r => r.id === id)?.label || id;
+
+// The signed-in person's own team record, or null if they aren't on the team
+export const getMyMembership = async () => {
+  const { data: { session } } = await supabase.auth.getSession();
+  if (!session) return null;
+  const { data, error } = await supabase
+    .from('team_members')
+    .select('*')
+    .eq('user_id', session.user.id)
+    .maybeSingle();
+  if (error) throw error;
+  return data;
+};
+
+export const getTeam = async () => {
+  const [{ data: members, error: e1 }, { data: invites, error: e2 }] = await Promise.all([
+    supabase.from('team_members').select('*').order('created_at'),
+    supabase.from('team_invites').select('*').order('created_at')
+  ]);
+  if (e1) throw e1;
+  if (e2) throw e2;
+  return { members: members || [], invites: invites || [] };
+};
+
+export const inviteMember = async (email, role, fullName) => {
+  const { error } = await supabase.rpc('admin_invite_member', { invite_email: email, invite_role: role, invite_name: fullName || null });
+  if (error) throw error;
+};
+
+export const cancelInvite = async (email) => {
+  const { error } = await supabase.from('team_invites').delete().eq('email', email);
+  if (error) throw error;
+};
+
+export const setMemberRole = async (userId, role) => {
+  const { error } = await supabase.rpc('admin_set_member_role', { member_id: userId, new_role: role });
+  if (error) throw error;
+};
+
+export const setMemberActive = async (userId, active) => {
+  const { error } = await supabase.rpc('admin_set_member_active', { member_id: userId, make_active: active });
+  if (error) throw error;
+};
+
 // fetch() for our own /api routes, with the signed-in user's token attached
 export const authFetch = async (url, options = {}) => {
   const token = await getAccessToken();

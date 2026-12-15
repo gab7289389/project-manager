@@ -63,6 +63,8 @@ const getServiceTypesFromTasks = (tasks) => {
 export default function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [authChecked, setAuthChecked] = useState(false);
+  // The signed-in person's team record (role, on/off). undefined = still checking
+  const [member, setMember] = useState(undefined);
   const [portal, setPortal] = useState('admin');
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [clients, setClients] = useState([]);
@@ -84,7 +86,15 @@ export default function App() {
     return () => listener.subscription.unsubscribe();
   }, []);
 
-  useEffect(() => { if (isAuthenticated) loadAllData(); }, [isAuthenticated]);
+  useEffect(() => {
+    if (!isAuthenticated) { setMember(undefined); return; }
+    db.getMyMembership()
+      .then(m => setMember(m || null))
+      .catch(err => { console.error(err); setMember(null); });
+  }, [isAuthenticated]);
+
+  const isAdmin = member?.active && member.role === 'admin';
+  useEffect(() => { if (isAdmin) loadAllData(); }, [isAdmin]);
 
   const loadAllData = async () => {
     try {
@@ -108,6 +118,9 @@ export default function App() {
 
   if (!authChecked) return <div className="h-screen flex items-center justify-center bg-gray-100"><div className="animate-spin text-4xl">⏳</div></div>;
   if (!isAuthenticated) return <LoginScreen />;
+  if (member === undefined) return <div className="h-screen flex items-center justify-center bg-gray-100"><div className="animate-spin text-4xl">⏳</div></div>;
+  if (!member || !member.active) return <AccessMessage icon="🚫" title="No access" text="This account isn't switched on for the team. Ask an admin if you think this is a mistake." onLogout={handleLogout} />;
+  if (member.role !== 'admin') return <AccessMessage icon="🛠️" title={`Hi${member.full_name ? ' ' + member.full_name : ''}`} text={`You're signed in as a ${db.roleLabel(member.role).toLowerCase()}. Your dashboard is coming soon.`} onLogout={handleLogout} />;
   if (loading) return <div className="h-screen flex items-center justify-center bg-gray-100"><div className="text-center"><div className="animate-spin text-4xl mb-4">⏳</div><p className="text-gray-500">Loading...</p></div></div>;
 
   return (
@@ -124,7 +137,20 @@ export default function App() {
         <button onClick={handleLogout} className="text-gray-400 hover:text-white text-xs">🚪 Logout</button>
       </div>
       <div className="flex-1 overflow-hidden">
-        {portal === 'admin' ? <AdminPortal clients={clients} setClients={setClients} services={services} setServices={setServices} editors={editors} setEditors={setEditors} projects={projects} setProjects={setProjects} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen} refreshData={loadAllData} /> : <Placeholder type={portal} />}
+        {portal === 'admin' ? <AdminPortal currentUserId={member.user_id} clients={clients} setClients={setClients} services={services} setServices={setServices} editors={editors} setEditors={setEditors} projects={projects} setProjects={setProjects} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen} refreshData={loadAllData} /> : <Placeholder type={portal} />}
+      </div>
+    </div>
+  );
+}
+
+function AccessMessage({ icon, title, text, onLogout }) {
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-purple-700 to-purple-900 flex items-center justify-center p-4">
+      <div className="bg-white rounded-2xl shadow-2xl p-8 w-full max-w-md text-center">
+        <p className="text-5xl mb-4">{icon}</p>
+        <h1 className="text-2xl font-bold text-gray-800">{title}</h1>
+        <p className="text-gray-500 mt-2">{text}</p>
+        <button onClick={onLogout} className="mt-6 w-full bg-purple-600 text-white py-3 rounded-xl font-semibold hover:bg-purple-700 transition">Sign out</button>
       </div>
     </div>
   );
@@ -135,7 +161,7 @@ function Placeholder({ type }) {
   return <div className="h-full flex items-center justify-center bg-gray-50"><div className="text-center text-gray-400"><p className="text-6xl mb-4">{cfg.icon}</p><p className="text-xl font-medium capitalize">{type} Portal</p><p className="text-sm mt-2">Coming soon</p></div></div>;
 }
 
-function AdminPortal({ clients, setClients, services, setServices, editors, setEditors, projects, setProjects, sidebarOpen, setSidebarOpen, refreshData }) {
+function AdminPortal({ currentUserId, clients, setClients, services, setServices, editors, setEditors, projects, setProjects, sidebarOpen, setSidebarOpen, refreshData }) {
   const [tab, setTab] = useState('projects');
   const [clientFilter, setClientFilter] = useState('all');
   const [expanded, setExpanded] = useState(null);
@@ -531,7 +557,7 @@ function AdminPortal({ clients, setClients, services, setServices, editors, setE
           <button onClick={() => setSidebarOpen(false)} className="lg:hidden text-2xl">&times;</button>
         </div>
         <nav className="flex-1 p-2 space-y-1">
-          {[{ id: 'projects', icon: '📁' }, { id: 'chat', icon: '💬' }, { id: 'database', icon: '🗄️' }].map(i => (
+          {[{ id: 'projects', icon: '📁' }, { id: 'chat', icon: '💬' }, { id: 'database', icon: '🗄️' }, { id: 'team', icon: '👥' }].map(i => (
             <button key={i.id} onClick={() => { setTab(i.id); setSidebarOpen(false); }} className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg capitalize ${tab === i.id ? 'bg-white text-purple-700' : 'text-purple-200 hover:bg-purple-600'}`}>{i.icon} {i.id}</button>
           ))}
         </nav>
@@ -655,6 +681,7 @@ function AdminPortal({ clients, setClients, services, setServices, editors, setE
           </>
         )}
         {tab === 'chat' && <div className="flex-1 flex items-center justify-center text-gray-400"><div className="text-center"><p className="text-4xl mb-2">💬</p><p>Chat coming soon</p></div></div>}
+        {tab === 'team' && <Team currentUserId={currentUserId} setSidebarOpen={setSidebarOpen} />}
         {tab === 'database' && <Database clients={clients} setClients={setClients} services={services} setServices={setServices} editors={editors} setEditors={setEditors} setSidebarOpen={setSidebarOpen} refreshData={refreshData} />}
       </main>
 
@@ -665,6 +692,98 @@ function AdminPortal({ clients, setClients, services, setServices, editors, setE
       {modal?.type === 'editNotes' && <EditNotesModal client={modal.client} onClose={() => setModal(null)} onSave={async (n) => { await updateClientNotes(modal.client.id, n); setModal(null); }} />}
       {modal?.type === 'deleteProject' && <DeleteProjectModal project={modal.project} onClose={() => setModal(null)} onDelete={async () => { await deleteProject(modal.project.id); setModal(null); }} />}
       {modal?.type === 'sendToClient' && <SendToClientModal project={modal.project} tasks={modal.tasks} client={modal.client} onClose={() => setModal(null)} onSend={async (ids) => { const ok = await sendToClient(modal.project, ids, modal.client); if (ok) setModal(null); }} />}
+    </div>
+  );
+}
+
+// =============================================
+// TEAM: invite people, set roles, switch accounts on/off
+// =============================================
+function Team({ currentUserId, setSidebarOpen }) {
+  const [team, setTeam] = useState({ members: [], invites: [] });
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [form, setForm] = useState({ email: '', name: '', role: 'shooter' });
+
+  const load = async () => {
+    try { setTeam(await db.getTeam()); }
+    catch (e) { console.error(e); alert('Could not load the team: ' + e.message); }
+    finally { setLoading(false); }
+  };
+  useEffect(() => { load(); }, []);
+
+  const run = async (fn) => {
+    setBusy(true);
+    try { await fn(); await load(); }
+    catch (e) { alert(e.message); }
+    finally { setBusy(false); }
+  };
+
+  const invite = (e) => {
+    e.preventDefault();
+    if (!form.email.trim()) return;
+    run(async () => { await db.inviteMember(form.email, form.role, form.name); setForm({ email: '', name: '', role: form.role }); });
+  };
+
+  const toggleActive = (m) => {
+    const name = m.full_name || m.email;
+    if (m.active && !confirm(`Switch off ${name}? They'll be signed out straight away and won't be able to sign in until you switch them back on.`)) return;
+    run(() => db.setMemberActive(m.user_id, !m.active));
+  };
+
+  return (
+    <div className="flex-1 flex flex-col overflow-hidden">
+      <div className="bg-white border-b p-3 sm:p-4 flex items-center gap-2"><button onClick={() => setSidebarOpen(true)} className="lg:hidden text-xl">☰</button><h1 className="text-lg font-bold">Team</h1></div>
+      <div className="flex-1 overflow-auto p-3 sm:p-6 space-y-6">
+        <form onSubmit={invite} className="bg-white rounded-xl border p-4">
+          <h2 className="font-semibold mb-1">Invite someone</h2>
+          <p className="text-sm text-gray-500 mb-3">Only invited emails can get an account. Once invited, create their login in Supabase (Authentication → Users → Add user) and they'll join with this role.</p>
+          <div className="grid gap-2 sm:grid-cols-4">
+            <input type="email" required value={form.email} onChange={e => setForm({ ...form, email: e.target.value })} placeholder="Email" className="border rounded-lg px-3 py-2 sm:col-span-1" />
+            <input value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} placeholder="Name" className="border rounded-lg px-3 py-2" />
+            <select value={form.role} onChange={e => setForm({ ...form, role: e.target.value })} className="border rounded-lg px-3 py-2">
+              {db.ROLES.map(r => <option key={r.id} value={r.id}>{r.label}</option>)}
+            </select>
+            <button type="submit" disabled={busy} className="bg-purple-600 text-white rounded-lg px-3 py-2 font-medium disabled:opacity-50">Invite</button>
+          </div>
+        </form>
+
+        {loading ? <p className="text-gray-400">Loading…</p> : (
+          <>
+            <div className="bg-white rounded-xl border overflow-hidden">
+              <h2 className="font-semibold p-4 border-b">People ({team.members.length})</h2>
+              {team.members.map(m => (
+                <div key={m.user_id} className={`p-4 border-b last:border-b-0 flex flex-wrap items-center gap-3 ${m.active ? '' : 'bg-gray-50 opacity-70'}`}>
+                  <div className="flex-1 min-w-[180px]">
+                    <p className="font-medium">{m.full_name || m.email}{m.user_id === currentUserId && <span className="ml-2 text-xs text-purple-600">(you)</span>}</p>
+                    {m.full_name && <p className="text-sm text-gray-500">{m.email}</p>}
+                  </div>
+                  <select value={m.role} disabled={busy || m.user_id === currentUserId} onChange={e => run(() => db.setMemberRole(m.user_id, e.target.value))} className="border rounded-lg px-2 py-1 text-sm">
+                    {db.ROLES.map(r => <option key={r.id} value={r.id}>{r.label}</option>)}
+                  </select>
+                  <span className={`text-xs px-2 py-1 rounded-full ${m.active ? 'bg-green-100 text-green-700' : 'bg-gray-200 text-gray-600'}`}>{m.active ? 'Active' : 'Switched off'}</span>
+                  {m.user_id !== currentUserId && (
+                    <button disabled={busy} onClick={() => toggleActive(m)} className={`text-sm px-3 py-1 rounded-lg disabled:opacity-50 ${m.active ? 'bg-red-50 text-red-600 hover:bg-red-100' : 'bg-green-50 text-green-700 hover:bg-green-100'}`}>{m.active ? 'Switch off' : 'Switch on'}</button>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            {team.invites.length > 0 && (
+              <div className="bg-white rounded-xl border overflow-hidden">
+                <h2 className="font-semibold p-4 border-b">Waiting for an account ({team.invites.length})</h2>
+                {team.invites.map(i => (
+                  <div key={i.email} className="p-4 border-b last:border-b-0 flex flex-wrap items-center gap-3">
+                    <div className="flex-1 min-w-[180px]"><p className="font-medium">{i.full_name || i.email}</p>{i.full_name && <p className="text-sm text-gray-500">{i.email}</p>}</div>
+                    <span className="text-sm text-gray-600">{db.roleLabel(i.role)}</span>
+                    <button disabled={busy} onClick={() => run(() => db.cancelInvite(i.email))} className="text-sm px-3 py-1 rounded-lg bg-gray-100 hover:bg-gray-200 disabled:opacity-50">Cancel invite</button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </>
+        )}
+      </div>
     </div>
   );
 }

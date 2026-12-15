@@ -17,6 +17,30 @@ export async function getRequestUser(req) {
   return data.user;
 }
 
+// Returns the signed-in user's team record ({ user_id, role, active, ... })
+// if they are an active team member, otherwise null.
+export async function getRequestMember(req) {
+  const user = await getRequestUser(req);
+  if (!user) return null;
+  const token = req.headers.authorization.slice(7);
+  const supabase = createClient(supabaseUrl, supabaseAnonKey, {
+    auth: { persistSession: false },
+    global: { headers: { Authorization: `Bearer ${token}` } }
+  });
+  const { data } = await supabase
+    .from('team_members')
+    .select('user_id, email, role, active')
+    .eq('user_id', user.id)
+    .maybeSingle();
+  return data?.active ? data : null;
+}
+
+// Only active admins may use the admin email routes.
+export async function getRequestAdmin(req) {
+  const member = await getRequestMember(req);
+  return member?.role === 'admin' ? member : null;
+}
+
 // Escape text before putting it into an email's HTML.
 export function escapeHtml(value) {
   return String(value ?? '')
