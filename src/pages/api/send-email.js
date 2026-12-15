@@ -1,7 +1,5 @@
-import { Resend } from 'resend';
 import { getRequestAdmin, escapeHtml } from '../../server/security';
-
-const resend = new Resend(process.env.RESEND_API_KEY);
+import { sendEmail } from '../../server/mailer';
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
@@ -14,7 +12,7 @@ export default async function handler(req, res) {
   }
 
   try {
-    const { to, projectName: rawProjectName, clientName: rawClientName, magicLinkToken, expiresAt, files, pendingFiles, previouslySentFiles, isResend: isResendEmail, isRevision, message: rawMessage } = req.body;
+    const { to, projectName: rawProjectName, clientName: rawClientName, magicLinkToken, expiresAt, files, pendingFiles, previouslySentFiles, isResend: isResendEmail, isRevision, message: rawMessage, projectId, clientId } = req.body;
     // Optional personal note from us, shown near the top of the email
     const message = typeof rawMessage === 'string' ? rawMessage.trim().slice(0, 2000) : '';
     const messageHtml = escapeHtml(message).replace(/\n/g, '<br>');
@@ -92,9 +90,11 @@ export default async function handler(req, res) {
         ? `Your revised files for <strong>${projectNameHtml}</strong> are ready for download:`
         : `Your files for <strong>${projectNameHtml}</strong> are ready for download:`;
 
-    const { data, error } = await resend.emails.send({
-      from: '"No Reply @ DXTR" <noreply@send.dxtr.au>',
-      replyTo: ['contact@dxtr.au'],
+    const { data, error } = await sendEmail({
+      kind: 'client_delivery',
+      projectId,
+      clientId,
+      sentBy: admin.user_id,
       to: recipients,
       subject,
       html: `

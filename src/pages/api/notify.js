@@ -1,10 +1,11 @@
-import { Resend } from 'resend';
 import { getRequestAdmin, escapeHtml } from '../../server/security';
+import { sendEmail, NOTIFY_EMAILS } from '../../server/mailer';
 
-const resend = new Resend(process.env.RESEND_API_KEY);
-
-// Your notification email addresses
-const NOTIFY_EMAILS = ['contact@dxtr.au'];
+// A clear line saying this is our own copy, and who the client email went to
+const internalBanner = (clientEmail, failed) => `
+  <p style="background:#f3f4f6;border-left:4px solid #6b7280;padding:8px 12px;color:#374151;font-size:13px;">
+    Internal notice for the DXTR team, not a copy of the client's email.${clientEmail ? `<br><strong>${failed ? 'The client email was meant for' : 'The client email went to'}:</strong> ${clientEmail}` : ''}
+  </p>`;
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
@@ -114,11 +115,16 @@ export default async function handler(req, res) {
         return res.status(400).json({ error: 'Unknown notification type' });
     }
 
-    const { error } = await resend.emails.send({
-      from: 'DXTR Internal <noreply@send.dxtr.au>',
+    // Banner goes straight after the opening <div>
+    html = html.replace(/(<div[^>]*>)/, `$1${internalBanner(type === 'project_complete' || type === 'project_revision' ? '' : data.clientEmail, type === 'files_sent' && !data.success)}`);
+    const { error } = await sendEmail({
+      kind: 'internal',
       to: NOTIFY_EMAILS,
       subject,
-      html
+      html,
+      projectId: rawData.projectId,
+      clientId: rawData.clientId,
+      sentBy: admin.user_id
     });
 
     if (error) {

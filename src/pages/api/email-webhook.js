@@ -1,7 +1,5 @@
-import { Resend } from 'resend';
 import { readRawBody, verifyResendWebhook, escapeHtml } from '../../server/security';
-
-const resend = new Resend(process.env.RESEND_API_KEY);
+import { sendEmail } from '../../server/mailer';
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
@@ -27,8 +25,8 @@ export default async function handler(req, res) {
         : from;
 
       // Send notification only (no content fetching to avoid rate limits)
-      const { data, error } = await resend.emails.send({
-        from: 'DXTR Internal <noreply@send.dxtr.au>',
+      const { error } = await sendEmail({
+        kind: 'internal',
         to: ['contact@dxtr.au'],
         subject: `📧 Reply from ${fromEmail}: ${subject}`,
         html: `

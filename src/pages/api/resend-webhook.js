@@ -1,10 +1,5 @@
-import { Resend } from 'resend';
 import { readRawBody, verifyResendWebhook, escapeHtml } from '../../server/security';
-
-const resend = new Resend(process.env.RESEND_API_KEY);
-
-// Notification emails
-const NOTIFY_EMAILS = ['contact@dxtr.au'];
+import { sendEmail, serverDb, NOTIFY_EMAILS, INTERNAL_PREFIX } from '../../server/mailer';
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
@@ -26,8 +21,25 @@ export default async function handler(req, res) {
     
     const eventType = event.type;
     const emailData = event.data;
+
+    // Update the email log (Admin > Emails) with what happened to this email
+    if (emailData?.email_id && process.env.SERVER_SECRET) {
+      const { error: logError } = await serverDb().rpc('server_email_event', {
+        p_secret: process.env.SERVER_SECRET, p_email_id: emailData.email_id, p_event: eventType, p_data: emailData
+      });
+      if (logError) console.error('Email log update error:', logError.message);
+    }
+
+    // Never send notices about our own internal notices (stops email loops)
+    if ((emailData?.subject || '').startsWith(INTERNAL_PREFIX)) {
+      return res.status(200).json({ received: true });
+    }
     
     // Notify on successful delivery
+    // Delivery receipts only for client file emails
+    if (eventType === 'email.delivered' && !/(?:ready|renewed): /.test(emailData?.subject || '')) {
+      return res.status(200).json({ received: true });
+    }
     if (eventType === 'email.delivered') {
       const recipientEmail = escapeHtml(emailData?.to?.[0] || 'Unknown');
       const emailSubject = emailData?.subject || 'Unknown subject';
@@ -37,8 +49,8 @@ export default async function handler(req, res) {
       const projectMatch = emailSubject.match(/(?:ready|renewed): (.+)$/);
       const projectName = escapeHtml(projectMatch ? projectMatch[1] : 'Unknown project');
       
-      const { error } = await resend.emails.send({
-        from: 'DXTR Internal <noreply@send.dxtr.au>',
+      const { error } = await sendEmail({
+        kind: 'internal',
         to: NOTIFY_EMAILS,
         subject: `✅ ${emailSubject.startsWith('Revised') ? 'Revision' : emailSubject.includes('renewed') ? 'Resent link' : 'Files'} delivered to ${recipientEmail}`,
         html: `
@@ -171,8 +183,8 @@ export default async function handler(req, res) {
     }
     
     // Send notification email
-    const { error } = await resend.emails.send({
-      from: 'DXTR Internal <noreply@send.dxtr.au>',
+    const { error } = await sendEmail({
+      kind: 'internal',
       to: NOTIFY_EMAILS,
       subject,
       html
