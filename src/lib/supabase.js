@@ -64,6 +64,32 @@ export const getTeam = async () => {
   return { members: members || [], invites: invites || [] };
 };
 
+// Add a person and create their login with a temporary password
+export const createMember = async (email, role, fullName, tempPassword) => {
+  const { error } = await supabase.rpc('admin_create_member', { new_email: email, new_role: role, new_name: fullName || null, temp_password: tempPassword });
+  if (error) throw error;
+};
+
+export const resetMemberPassword = async (userId, tempPassword) => {
+  const { error } = await supabase.rpc('admin_reset_member_password', { member_id: userId, temp_password: tempPassword });
+  if (error) throw error;
+};
+
+// Set your own password (also used after signing in with a temporary one)
+export const changeMyPassword = async (newPassword) => {
+  const { error } = await supabase.auth.updateUser({ password: newPassword });
+  if (error) throw error;
+  const { error: flagError } = await supabase.rpc('clear_my_password_flag');
+  if (flagError) throw flagError;
+};
+
+// A readable random temporary password, e.g. "plum-river-4821"
+export const makeTempPassword = () => {
+  const words = ['plum', 'river', 'cedar', 'harbor', 'maple', 'comet', 'amber', 'falcon', 'meadow', 'coral', 'summit', 'willow', 'ember', 'lagoon', 'pepper', 'orbit'];
+  const rand = (n) => crypto.getRandomValues(new Uint32Array(1))[0] % n;
+  return `${words[rand(words.length)]}-${words[rand(words.length)]}-${1000 + rand(9000)}`;
+};
+
 export const inviteMember = async (email, role, fullName) => {
   const { error } = await supabase.rpc('admin_invite_member', { invite_email: email, invite_role: role, invite_name: fullName || null });
   if (error) throw error;

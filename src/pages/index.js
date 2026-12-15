@@ -120,6 +120,7 @@ export default function App() {
   if (!isAuthenticated) return <LoginScreen />;
   if (member === undefined) return <div className="h-screen flex items-center justify-center bg-gray-100"><div className="animate-spin text-4xl">⏳</div></div>;
   if (!member || !member.active) return <AccessMessage icon="🚫" title="No access" text="This account isn't switched on for the team. Ask an admin if you think this is a mistake." onLogout={handleLogout} />;
+  if (member.must_change_password) return <ChangePasswordScreen onDone={() => setMember({ ...member, must_change_password: false })} onLogout={handleLogout} />;
   if (member.role !== 'admin') return <AccessMessage icon="🛠️" title={`Hi${member.full_name ? ' ' + member.full_name : ''}`} text={`You're signed in as a ${db.roleLabel(member.role).toLowerCase()}. Your dashboard is coming soon.`} onLogout={handleLogout} />;
   if (loading) return <div className="h-screen flex items-center justify-center bg-gray-100"><div className="text-center"><div className="animate-spin text-4xl mb-4">⏳</div><p className="text-gray-500">Loading...</p></div></div>;
 
@@ -138,6 +139,42 @@ export default function App() {
       </div>
       <div className="flex-1 overflow-hidden">
         {portal === 'admin' ? <AdminPortal currentUserId={member.user_id} clients={clients} setClients={setClients} services={services} setServices={setServices} editors={editors} setEditors={setEditors} projects={projects} setProjects={setProjects} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen} refreshData={loadAllData} /> : <Placeholder type={portal} />}
+      </div>
+    </div>
+  );
+}
+
+function ChangePasswordScreen({ onDone, onLogout, onCancel }) {
+  const [pw, setPw] = useState('');
+  const [pw2, setPw2] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const submit = async (e) => {
+    e.preventDefault();
+    if (pw.length < 8) return setError('Use at least 8 characters');
+    if (pw !== pw2) return setError("The two passwords don't match");
+    setBusy(true);
+    try { await db.changeMyPassword(pw); onDone(); }
+    catch (err) { setError(err.message); }
+    finally { setBusy(false); }
+  };
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-purple-700 to-purple-900 flex items-center justify-center p-4">
+      <div className="bg-white rounded-2xl shadow-2xl p-8 w-full max-w-md">
+        <div className="text-center mb-6">
+          <p className="text-5xl mb-4">🔑</p>
+          <h1 className="text-2xl font-bold text-gray-800">Choose your password</h1>
+          <p className="text-gray-500 mt-2">{onCancel ? 'Pick a new password for your account.' : "You signed in with a temporary password. Pick your own to carry on."}</p>
+        </div>
+        <form onSubmit={submit} className="space-y-3">
+          <input type="password" value={pw} onChange={e => { setPw(e.target.value); setError(''); }} placeholder="New password" autoComplete="new-password" className="w-full px-4 py-3 border-2 border-gray-200 rounded-xl focus:border-purple-500 focus:outline-none text-lg" autoFocus required />
+          <input type="password" value={pw2} onChange={e => { setPw2(e.target.value); setError(''); }} placeholder="Type it again" autoComplete="new-password" className="w-full px-4 py-3 border-2 border-gray-200 rounded-xl focus:border-purple-500 focus:outline-none text-lg" required />
+          {error && <p className="text-red-500 text-sm">{error}</p>}
+          <button type="submit" disabled={busy} className="w-full bg-purple-600 text-white py-3 rounded-xl font-semibold hover:bg-purple-700 transition disabled:opacity-50">{busy ? 'Saving...' : 'Save password'}</button>
+          {onCancel
+            ? <button type="button" onClick={onCancel} className="w-full text-gray-500 text-sm py-2">Cancel</button>
+            : <button type="button" onClick={onLogout} className="w-full text-gray-500 text-sm py-2">Sign out</button>}
+        </form>
       </div>
     </div>
   );
@@ -703,7 +740,9 @@ function Team({ currentUserId, setSidebarOpen }) {
   const [team, setTeam] = useState({ members: [], invites: [] });
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [form, setForm] = useState({ email: '', name: '', role: 'shooter' });
+  const [form, setForm] = useState({ email: '', name: '', role: 'shooter', password: db.makeTempPassword() });
+  const [created, setCreated] = useState(null);
+  const [changingPassword, setChangingPassword] = useState(false);
 
   const load = async () => {
     try { setTeam(await db.getTeam()); }
@@ -719,10 +758,20 @@ function Team({ currentUserId, setSidebarOpen }) {
     finally { setBusy(false); }
   };
 
-  const invite = (e) => {
+  const addPerson = (e) => {
     e.preventDefault();
     if (!form.email.trim()) return;
-    run(async () => { await db.inviteMember(form.email, form.role, form.name); setForm({ email: '', name: '', role: form.role }); });
+    run(async () => {
+      await db.createMember(form.email, form.role, form.name, form.password);
+      setCreated({ email: form.email.trim().toLowerCase(), name: form.name, password: form.password });
+      setForm({ email: '', name: '', role: form.role, password: db.makeTempPassword() });
+    });
+  };
+
+  const resetPassword = (m) => {
+    const temp = db.makeTempPassword();
+    if (!confirm(`Give ${m.full_name || m.email} a new temporary password? They'll be signed out and asked to choose a new password next time.`)) return;
+    run(async () => { await db.resetMemberPassword(m.user_id, temp); setCreated({ email: m.email, name: m.full_name, password: temp }); });
   };
 
   const toggleActive = (m) => {
@@ -731,21 +780,34 @@ function Team({ currentUserId, setSidebarOpen }) {
     run(() => db.setMemberActive(m.user_id, !m.active));
   };
 
+  if (changingPassword) return <div className="fixed inset-0 z-50"><ChangePasswordScreen onDone={() => { setChangingPassword(false); alert('Password changed'); }} onCancel={() => setChangingPassword(false)} /></div>;
+
   return (
     <div className="flex-1 flex flex-col overflow-hidden">
       <div className="bg-white border-b p-3 sm:p-4 flex items-center gap-2"><button onClick={() => setSidebarOpen(true)} className="lg:hidden text-xl">☰</button><h1 className="text-lg font-bold">Team</h1></div>
       <div className="flex-1 overflow-auto p-3 sm:p-6 space-y-6">
-        <form onSubmit={invite} className="bg-white rounded-xl border p-4">
-          <h2 className="font-semibold mb-1">Invite someone</h2>
-          <p className="text-sm text-gray-500 mb-3">Only invited emails can get an account. Once invited, create their login in Supabase (Authentication → Users → Add user) and they'll join with this role.</p>
-          <div className="grid gap-2 sm:grid-cols-4">
-            <input type="email" required value={form.email} onChange={e => setForm({ ...form, email: e.target.value })} placeholder="Email" className="border rounded-lg px-3 py-2 sm:col-span-1" />
+        <form onSubmit={addPerson} className="bg-white rounded-xl border p-4">
+          <div className="flex items-start justify-between gap-2 mb-1">
+            <h2 className="font-semibold">Add someone</h2>
+            <button type="button" onClick={() => setChangingPassword(true)} className="text-sm text-purple-600 hover:underline">Change my password</button>
+          </div>
+          <p className="text-sm text-gray-500 mb-3">This creates their login straight away. Send them the email and temporary password; they'll choose their own password the first time they sign in.</p>
+          <div className="grid gap-2 sm:grid-cols-5">
+            <input type="email" required value={form.email} onChange={e => setForm({ ...form, email: e.target.value })} placeholder="Email" className="border rounded-lg px-3 py-2" />
             <input value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} placeholder="Name" className="border rounded-lg px-3 py-2" />
             <select value={form.role} onChange={e => setForm({ ...form, role: e.target.value })} className="border rounded-lg px-3 py-2">
               {db.ROLES.map(r => <option key={r.id} value={r.id}>{r.label}</option>)}
             </select>
-            <button type="submit" disabled={busy} className="bg-purple-600 text-white rounded-lg px-3 py-2 font-medium disabled:opacity-50">Invite</button>
+            <input value={form.password} onChange={e => setForm({ ...form, password: e.target.value })} placeholder="Temporary password" className="border rounded-lg px-3 py-2 font-mono text-sm" required minLength={8} />
+            <button type="submit" disabled={busy} className="bg-purple-600 text-white rounded-lg px-3 py-2 font-medium disabled:opacity-50">Add</button>
           </div>
+          {created && (
+            <div className="mt-3 p-3 rounded-lg bg-green-50 border border-green-200 text-sm">
+              <p className="font-medium text-green-800">Login created. Send these to {created.name || created.email}:</p>
+              <p className="mt-1 font-mono">Email: {created.email}<br />Temporary password: {created.password}</p>
+              <button type="button" onClick={() => setCreated(null)} className="mt-2 text-green-700 underline">Done</button>
+            </div>
+          )}
         </form>
 
         {loading ? <p className="text-gray-400">Loading…</p> : (
@@ -776,6 +838,9 @@ function Team({ currentUserId, setSidebarOpen }) {
                     </div>
                   )}
                   <span className={`text-xs px-2 py-1 rounded-full ${m.active ? 'bg-green-100 text-green-700' : 'bg-gray-200 text-gray-600'}`}>{m.active ? 'Active' : 'Switched off'}</span>
+                  {m.user_id !== currentUserId && m.active && (
+                    <button disabled={busy} onClick={() => resetPassword(m)} className="text-sm px-3 py-1 rounded-lg bg-gray-100 hover:bg-gray-200 disabled:opacity-50">Reset password</button>
+                  )}
                   {m.user_id !== currentUserId && (
                     <button disabled={busy} onClick={() => toggleActive(m)} className={`text-sm px-3 py-1 rounded-lg disabled:opacity-50 ${m.active ? 'bg-red-50 text-red-600 hover:bg-red-100' : 'bg-green-50 text-green-700 hover:bg-green-100'}`}>{m.active ? 'Switch off' : 'Switch on'}</button>
                   )}
@@ -785,7 +850,7 @@ function Team({ currentUserId, setSidebarOpen }) {
 
             {team.invites.length > 0 && (
               <div className="bg-white rounded-xl border overflow-hidden">
-                <h2 className="font-semibold p-4 border-b">Waiting for an account ({team.invites.length})</h2>
+                <h2 className="font-semibold p-4 border-b">Invited, no login yet ({team.invites.length})</h2>
                 {team.invites.map(i => (
                   <div key={i.email} className="p-4 border-b last:border-b-0 flex flex-wrap items-center gap-3">
                     <div className="flex-1 min-w-[180px]"><p className="font-medium">{i.full_name || i.email}</p>{i.full_name && <p className="text-sm text-gray-500">{i.email}</p>}</div>

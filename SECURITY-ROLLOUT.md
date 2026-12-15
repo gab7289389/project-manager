@@ -36,5 +36,7 @@ Everyone who already has a login becomes an **admin**. From then on:
 - Open the app in a private window without signing in: you only see the sign-in screen.
 
 ## Adding a team member later
-1. In the app, open **Team** → enter their email, name and role → **Invite**.
-2. Supabase → **Authentication → Users → Add user → Create new user**: their email, a temporary password, tick **Auto Confirm User**. Send them the password and ask them to change it.
+Run `supabase/migrations/20261215020000_create_logins_from_app.sql` once (same as step 4). Then:
+1. In the app, open **Team** → **Add someone**: email, name, role. A temporary password is filled in for you.
+2. Send them the email and temporary password. The first time they sign in, they choose their own password.
+**Reset password** on the Team page gives someone a new temporary password if they forget theirs.
