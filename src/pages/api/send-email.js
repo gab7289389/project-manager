@@ -1,4 +1,5 @@
 import { Resend } from 'resend';
+import { getRequestUser, escapeHtml } from '../../server/security';
 
 const resend = new Resend(process.env.RESEND_API_KEY);
 
@@ -7,8 +8,18 @@ export default async function handler(req, res) {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
+  const user = await getRequestUser(req);
+  if (!user) {
+    return res.status(401).json({ error: 'Not signed in', errorType: 'auth_error' });
+  }
+
   try {
-    const { to, projectName, clientName, magicLinkToken, files, pendingFiles, previouslySentFiles, isResend: isResendEmail } = req.body;
+    const { to, projectName: rawProjectName, clientName: rawClientName, magicLinkToken, files, pendingFiles, previouslySentFiles, isResend: isResendEmail } = req.body;
+    // Plain-text versions for the subject line and text email, escaped versions for HTML
+    const projectName = rawProjectName;
+    const clientName = rawClientName;
+    const projectNameHtml = escapeHtml(rawProjectName);
+    const clientNameHtml = escapeHtml(rawClientName);
 
     // Handle both single email (string) and multiple emails (array)
     const recipients = Array.isArray(to) ? to : [to];
@@ -48,11 +59,14 @@ export default async function handler(req, res) {
     }
 
     const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000';
-    const downloadUrl = `${appUrl}/download/${magicLinkToken}`;
+    const downloadUrl = `${appUrl}/download/${encodeURIComponent(magicLinkToken)}`;
 
     const newFileList = files?.length ? files.map(f => `• ${f.type}`).join('\n') : '';
     const pendingFileList = pendingFiles?.length ? pendingFiles.map(f => `• ${f.type}`).join('\n') : '';
     const previousFileList = previouslySentFiles?.length ? previouslySentFiles.map(f => `• ${f.type}`).join('\n') : '';
+    const newFileListHtml = escapeHtml(newFileList);
+    const pendingFileListHtml = escapeHtml(pendingFileList);
+    const previousFileListHtml = escapeHtml(previousFileList);
     
     const subject = isResendEmail 
       ? `📎 Download link renewed: ${projectName}`
@@ -63,8 +77,8 @@ export default async function handler(req, res) {
       : '📁 Your Files Are Ready';
     
     const introText = isResendEmail
-      ? `Here's a fresh download link for your files for <strong>${projectName}</strong>:`
-      : `Your files for <strong>${projectName}</strong> are ready for download:`;
+      ? `Here's a fresh download link for your files for <strong>${projectNameHtml}</strong>:`
+      : `Your files for <strong>${projectNameHtml}</strong> are ready for download:`;
 
     const { data, error } = await resend.emails.send({
       from: 'DXTR Notifications <notif@send.dxtr.au>',
@@ -84,28 +98,28 @@ export default async function handler(req, res) {
           </div>
           
           <div style="background: #f9fafb; padding: 30px; border: 1px solid #e5e7eb; border-top: none; border-radius: 0 0 12px 12px;">
-            <p style="margin-top: 0;">Hi ${clientName},</p>
+            <p style="margin-top: 0;">Hi ${clientNameHtml},</p>
             
             <p>${introText}</p>
             
             ${newFileList ? `
             <div style="background: white; padding: 15px; border-radius: 8px; border: 1px solid #10b981; margin: 20px 0;">
               <p style="margin: 0; color: #059669; font-size: 14px;"><strong>${isResendEmail ? '📦 Available for download:' : '🆕 New files ready:'}</strong></p>
-              <p style="margin: 10px 0 0 0; white-space: pre-line;">${newFileList}</p>
+              <p style="margin: 10px 0 0 0; white-space: pre-line;">${newFileListHtml}</p>
             </div>
             ` : ''}
             
             ${previouslySentFiles?.length ? `
             <div style="background: white; padding: 15px; border-radius: 8px; border: 1px solid #e5e7eb; margin: 20px 0;">
               <p style="margin: 0; color: #6b7280; font-size: 14px;"><strong>📦 Previously sent (also available):</strong></p>
-              <p style="margin: 10px 0 0 0; white-space: pre-line; color: #6b7280;">${previousFileList}</p>
+              <p style="margin: 10px 0 0 0; white-space: pre-line; color: #6b7280;">${previousFileListHtml}</p>
             </div>
             ` : ''}
             
             ${pendingFiles?.length ? `
             <div style="background: #f3f4f6; padding: 15px; border-radius: 8px; border: 1px solid #d1d5db; margin: 20px 0;">
               <p style="margin: 0; color: #6b7280; font-size: 14px;"><strong>⏳ Still in progress:</strong></p>
-              <p style="margin: 10px 0 0 0; white-space: pre-line; color: #9ca3af;">${pendingFileList}</p>
+              <p style="margin: 10px 0 0 0; white-space: pre-line; color: #9ca3af;">${pendingFileListHtml}</p>
               <p style="margin: 10px 0 0 0; font-size: 12px; color: #9ca3af;">We'll send another email when these are ready.</p>
             </div>
             ` : ''}

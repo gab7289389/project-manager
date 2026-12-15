@@ -1,4 +1,5 @@
 import { Resend } from 'resend';
+import { readRawBody, verifyResendWebhook, escapeHtml } from '../../server/security';
 
 const resend = new Resend(process.env.RESEND_API_KEY);
 
@@ -11,7 +12,11 @@ export default async function handler(req, res) {
   }
 
   try {
-    const event = req.body;
+    const rawBody = await readRawBody(req);
+    if (!verifyResendWebhook(req, rawBody)) {
+      return res.status(401).json({ error: 'Invalid signature' });
+    }
+    const event = JSON.parse(rawBody);
     
     console.log('Resend webhook received:', JSON.stringify(event, null, 2));
     
@@ -24,13 +29,13 @@ export default async function handler(req, res) {
     
     // Notify on successful delivery
     if (eventType === 'email.delivered') {
-      const recipientEmail = emailData?.to?.[0] || 'Unknown';
+      const recipientEmail = escapeHtml(emailData?.to?.[0] || 'Unknown');
       const emailSubject = emailData?.subject || 'Unknown subject';
       
       // Extract project/client info from subject line
       // Subject format: "Your files are ready: ProjectName" or "📎 Download link renewed: ProjectName"
       const projectMatch = emailSubject.match(/(?:ready|renewed): (.+)$/);
-      const projectName = projectMatch ? projectMatch[1] : 'Unknown project';
+      const projectName = escapeHtml(projectMatch ? projectMatch[1] : 'Unknown project');
       
       const { error } = await resend.emails.send({
         from: 'DXTR Internal <internal@send.dxtr.au>',
@@ -65,8 +70,8 @@ export default async function handler(req, res) {
     // Build notification based on event type
     let subject = '';
     let html = '';
-    const recipientEmail = emailData?.to?.[0] || 'Unknown';
-    const emailSubject = emailData?.subject || 'Unknown subject';
+    const recipientEmail = escapeHtml(emailData?.to?.[0] || 'Unknown');
+    const emailSubject = escapeHtml(emailData?.subject || 'Unknown subject');
     
     switch (eventType) {
       case 'email.bounced':
@@ -78,8 +83,8 @@ export default async function handler(req, res) {
             <table style="width: 100%; border-collapse: collapse; margin: 20px 0;">
               <tr><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;"><strong>To:</strong></td><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;">${recipientEmail}</td></tr>
               <tr><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;"><strong>Subject:</strong></td><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;">${emailSubject}</td></tr>
-              <tr><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;"><strong>Bounce Type:</strong></td><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;">${emailData?.bounce?.type || 'Unknown'}</td></tr>
-              <tr><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;"><strong>Reason:</strong></td><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;">${emailData?.bounce?.message || 'No reason provided'}</td></tr>
+              <tr><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;"><strong>Bounce Type:</strong></td><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;">${escapeHtml(emailData?.bounce?.type || 'Unknown')}</td></tr>
+              <tr><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;"><strong>Reason:</strong></td><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;">${escapeHtml(emailData?.bounce?.message || 'No reason provided')}</td></tr>
             </table>
             <p style="color: #ef4444; font-weight: bold;">⚠️ Action required: Contact the client directly or verify their email address.</p>
             <p style="color: #6b7280; font-size: 12px; margin-top: 20px;">
@@ -134,7 +139,7 @@ export default async function handler(req, res) {
             <table style="width: 100%; border-collapse: collapse; margin: 20px 0;">
               <tr><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;"><strong>To:</strong></td><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;">${recipientEmail}</td></tr>
               <tr><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;"><strong>Subject:</strong></td><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;">${emailSubject}</td></tr>
-              <tr><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;"><strong>Error:</strong></td><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;">${emailData?.error?.message || 'Unknown error'}</td></tr>
+              <tr><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;"><strong>Error:</strong></td><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;">${escapeHtml(emailData?.error?.message || 'Unknown error')}</td></tr>
             </table>
             <p style="color: #ef4444; font-weight: bold;">⚠️ Action required: The client did NOT receive this email. Contact them directly or try resending.</p>
             <p style="color: #6b7280; font-size: 12px; margin-top: 20px;">
@@ -153,8 +158,8 @@ export default async function handler(req, res) {
             <table style="width: 100%; border-collapse: collapse; margin: 20px 0;">
               <tr><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;"><strong>To:</strong></td><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;">${recipientEmail}</td></tr>
               <tr><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;"><strong>Subject:</strong></td><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;">${emailSubject}</td></tr>
-              <tr><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;"><strong>Reason:</strong></td><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;">${emailData?.suppressed?.reason || 'On suppression list'}</td></tr>
-              <tr><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;"><strong>Type:</strong></td><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;">${emailData?.suppressed?.type || 'Unknown'}</td></tr>
+              <tr><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;"><strong>Reason:</strong></td><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;">${escapeHtml(emailData?.suppressed?.reason || 'On suppression list')}</td></tr>
+              <tr><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;"><strong>Type:</strong></td><td style="padding: 8px; border-bottom: 1px solid #e5e7eb;">${escapeHtml(emailData?.suppressed?.type || 'Unknown')}</td></tr>
             </table>
             <p style="color: #ef4444; font-weight: bold;">⚠️ Action required: The client did NOT receive this email. Their email address may be invalid or they previously marked emails as spam. Contact them directly with a different email address.</p>
             <p style="color: #6b7280; font-size: 12px; margin-top: 20px;">
@@ -184,3 +189,8 @@ export default async function handler(req, res) {
     return res.status(200).json({ received: true, error: error.message });
   }
 }
+
+// Signature checks need the exact raw body, so Next.js must not parse it
+export const config = {
+  api: { bodyParser: false },
+};
