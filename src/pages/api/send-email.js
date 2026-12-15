@@ -93,7 +93,7 @@ export default async function handler(req, res) {
         : `Your files for <strong>${projectNameHtml}</strong> are ready for download:`;
 
     const { data, error } = await resend.emails.send({
-      from: 'DXTR <noreply@send.dxtr.au>',
+      from: '"No Reply @ DXTR" <noreply@send.dxtr.au>',
       replyTo: ['contact@dxtr.au'],
       to: recipients,
       subject,
