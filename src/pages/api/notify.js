@@ -1,4 +1,5 @@
 import { Resend } from 'resend';
+import { getRequestUser, escapeHtml } from '../../server/security';
 
 const resend = new Resend(process.env.RESEND_API_KEY);
 
@@ -10,8 +11,23 @@ export default async function handler(req, res) {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
+  const user = await getRequestUser(req);
+  if (!user) {
+    return res.status(401).json({ error: 'Not signed in' });
+  }
+
   try {
-    const { type, data } = req.body;
+    const { type, data: rawData = {} } = req.body;
+    // Escape everything that goes into the email HTML
+    const data = {
+      ...rawData,
+      projectName: escapeHtml(rawData.projectName),
+      clientName: escapeHtml(rawData.clientName),
+      clientEmail: escapeHtml(rawData.clientEmail),
+      revisionNote: rawData.revisionNote ? escapeHtml(rawData.revisionNote) : '',
+      error: rawData.error ? escapeHtml(rawData.error) : '',
+      files: Array.isArray(rawData.files) ? rawData.files.map(f => escapeHtml(f)) : []
+    };
 
     let subject = '';
     let html = '';

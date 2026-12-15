@@ -1,4 +1,5 @@
 import { Resend } from 'resend';
+import { readRawBody, verifyResendWebhook, escapeHtml } from '../../server/security';
 
 const resend = new Resend(process.env.RESEND_API_KEY);
 
@@ -8,13 +9,17 @@ export default async function handler(req, res) {
   }
 
   try {
-    const event = req.body;
+    const rawBody = await readRawBody(req);
+    if (!verifyResendWebhook(req, rawBody)) {
+      return res.status(401).json({ error: 'Invalid signature' });
+    }
+    const event = JSON.parse(rawBody);
     console.log('Webhook received:', event.type);
 
     if (event.type === 'email.received') {
       const from = event.data.from || '';
       const subject = event.data.subject || '(No subject)';
-      const emailId = event.data.email_id;
+      const emailId = encodeURIComponent(event.data.email_id || '');
       
       // Extract email address
       const fromEmail = from.includes('<') 
@@ -29,16 +34,16 @@ export default async function handler(req, res) {
         html: `
           <div style="padding: 20px; background: #7c3aed; color: white; margin-bottom: 20px; border-radius: 8px 8px 0 0;">
             <h2 style="margin: 0 0 10px 0;">📧 Client Reply</h2>
-            <p style="margin: 0; font-size: 20px;"><strong>${fromEmail}</strong></p>
+            <p style="margin: 0; font-size: 20px;"><strong>${escapeHtml(fromEmail)}</strong></p>
           </div>
           <div style="padding: 20px; border: 1px solid #ddd; border-top: none; border-radius: 0 0 8px 8px;">
-            <p><strong>Subject:</strong> ${subject}</p>
+            <p><strong>Subject:</strong> ${escapeHtml(subject)}</p>
             <p style="margin-top: 20px;">A client has replied to your email.</p>
             <a href="https://resend.com/emails/${emailId}" style="display: inline-block; background: #7c3aed; color: white; padding: 12px 24px; border-radius: 6px; text-decoration: none; font-weight: 600; margin: 15px 0;">
               View Full Message & Attachments →
             </a>
             <p style="margin-top: 20px; padding-top: 15px; border-top: 1px solid #eee; color: #666;">
-              Or reply directly to: <a href="mailto:${fromEmail}" style="color: #7c3aed;">${fromEmail}</a>
+              Or reply directly to: <a href="mailto:${encodeURIComponent(fromEmail)}" style="color: #7c3aed;">${escapeHtml(fromEmail)}</a>
             </p>
           </div>
         `,
@@ -60,3 +65,8 @@ export default async function handler(req, res) {
     return res.status(200).json({ received: true, error: error.message });
   }
 }
+
+// Signature checks need the exact raw body, so Next.js must not parse it
+export const config = {
+  api: { bodyParser: false },
+};
