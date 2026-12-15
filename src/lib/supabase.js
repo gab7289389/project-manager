@@ -131,7 +131,7 @@ export const authFetch = async (url, options = {}) => {
 
 // CLIENTS
 export const getClients = async () => {
-  const { data, error } = await supabase.from('clients').select('*').order('name');
+  const { data, error } = await supabase.from('clients').select('*, assets:client_assets(*)').order('name');
   if (error) throw error;
   return data;
 };
@@ -150,6 +150,106 @@ export const updateClient = async (id, updates) => {
 
 export const deleteClient = async (id) => {
   const { error } = await supabase.from('clients').delete().eq('id', id);
+  if (error) throw error;
+};
+
+// CLIENT FILES (floor plan template, logos, ...)
+export const addClientAsset = async (asset) => {
+  const { data, error } = await supabase.from('client_assets').insert(asset).select().single();
+  if (error) throw error;
+  return data;
+};
+
+export const deleteClientAsset = async (asset) => {
+  const { error } = await supabase.from('client_assets').delete().eq('id', asset.id);
+  if (error) throw error;
+  deleteFile(asset.url).catch(console.error);
+};
+
+// PACKAGES (a bundle of services with its own price)
+export const getPackages = async () => {
+  const { data, error } = await supabase.from('packages').select('*').order('name');
+  if (error) throw error;
+  return data;
+};
+
+export const createPackage = async (pkg) => {
+  const { data, error } = await supabase.from('packages').insert(pkg).select().single();
+  if (error) throw error;
+  return data;
+};
+
+export const updatePackage = async (id, updates) => {
+  const { data, error } = await supabase.from('packages').update(updates).eq('id', id).select().single();
+  if (error) throw error;
+  return data;
+};
+
+export const deletePackage = async (id) => {
+  const { error } = await supabase.from('packages').delete().eq('id', id);
+  if (error) throw error;
+};
+
+// PEOPLE ON PROJECTS
+export const WORK_ROLES = [
+  { id: 'shooter', label: 'Shooter' },
+  { id: 'photo_editor', label: 'Photo editor' },
+  { id: 'video_editor', label: 'Video editor' },
+  { id: 'floor_plan_editor', label: 'Floor plan editor' }
+];
+
+// Everyone who can be given work, one row per job they can do
+export const getTeamWorkers = async () => {
+  const { data, error } = await supabase.from('team_workers').select('*').order('full_name');
+  if (error) throw error;
+  return data;
+};
+
+// Replace a project's people with this list: [{ user_id, work_role }]
+export const setProjectAssignments = async (projectId, list) => {
+  const { error: delError } = await supabase.from('project_assignments').delete().eq('project_id', projectId);
+  if (delError) throw delError;
+  if (!list.length) return [];
+  const { data, error } = await supabase.from('project_assignments').insert(list.map(a => ({ ...a, project_id: projectId }))).select();
+  if (error) throw error;
+  return data;
+};
+
+// EMAILS: log of everything sent, and timed emails waiting to go
+export const getEmailLogs = async (limit = 200) => {
+  const { data, error } = await supabase
+    .from('email_logs')
+    .select('id, created_at, updated_at, kind, subject, recipients, status, error, email_id, project_id, client_id')
+    .order('created_at', { ascending: false })
+    .limit(limit);
+  if (error) throw error;
+  return data;
+};
+
+export const getEmailLogHtml = async (id) => {
+  const { data, error } = await supabase.from('email_logs').select('html').eq('id', id).single();
+  if (error) throw error;
+  return data?.html || '';
+};
+
+export const getScheduledEmails = async () => {
+  const { data, error } = await supabase
+    .from('scheduled_emails')
+    .select('id, send_at, kind, to_emails, subject, status, attempts, last_error, sent_at, project_id, created_at')
+    .order('send_at', { ascending: false })
+    .limit(100);
+  if (error) throw error;
+  return data;
+};
+
+export const scheduleEmail = async (email) => {
+  const { data, error } = await supabase.from('scheduled_emails').insert(email).select().single();
+  if (error) throw error;
+  return data;
+};
+
+export const cancelScheduledEmail = async (id) => {
+  const { error } = await supabase.from('scheduled_emails').update({ status: 'cancelled' }).eq('id', id).eq('status', 'pending');
   if (error) throw error;
 };
 
@@ -207,8 +307,9 @@ export const getProjects = async () => {
     .from('projects')
     .select(`
       *,
-      client:clients(*),
+      client:clients!projects_client_id_fkey(*),
       tasks(*),
+      assignments:project_assignments(*),
       revisions(*)
     `)
     .order('due_date');
@@ -340,6 +441,7 @@ export const markMagicLinkAccessed = async (token) => {
 };
 
 // FILE STORAGE with progress and speed tracking
+// folder is a project id, or e.g. "clients/<id>" for client files
 export const uploadFile = async (projectId, file, onProgress) => {
   const accessToken = await getAccessToken();
   if (!accessToken) throw new Error('Not signed in');
