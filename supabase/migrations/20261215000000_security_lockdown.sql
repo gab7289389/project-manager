@@ -9,6 +9,7 @@
 -- Bring the schema file in line with the live database
 ALTER TABLE clients     ADD COLUMN IF NOT EXISTS additional_emails TEXT[] DEFAULT '{}';
 ALTER TABLE magic_links ADD COLUMN IF NOT EXISTS pending_task_ids UUID[] DEFAULT '{}';
+ALTER TABLE magic_links ADD COLUMN IF NOT EXISTS accessed_at TIMESTAMP WITH TIME ZONE;
 
 -- ---------------------------------------------
 -- Team members: only these accounts can use the app.
