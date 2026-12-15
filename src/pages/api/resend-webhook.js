@@ -38,9 +38,9 @@ export default async function handler(req, res) {
       const projectName = escapeHtml(projectMatch ? projectMatch[1] : 'Unknown project');
       
       const { error } = await resend.emails.send({
-        from: 'DXTR Internal <internal@send.dxtr.au>',
+        from: 'DXTR Internal <noreply@send.dxtr.au>',
         to: NOTIFY_EMAILS,
-        subject: `✅ Files delivered to ${recipientEmail}`,
+        subject: `✅ ${emailSubject.startsWith('Revised') ? 'Revision' : emailSubject.includes('renewed') ? 'Resent link' : 'Files'} delivered to ${recipientEmail}`,
         html: `
           <div style="font-family: sans-serif; max-width: 600px;">
             <h2 style="color: #10b981;">✅ Email Successfully Delivered</h2>
@@ -172,7 +172,7 @@ export default async function handler(req, res) {
     
     // Send notification email
     const { error } = await resend.emails.send({
-      from: 'DXTR Internal <internal@send.dxtr.au>',
+      from: 'DXTR Internal <noreply@send.dxtr.au>',
       to: NOTIFY_EMAILS,
       subject,
       html

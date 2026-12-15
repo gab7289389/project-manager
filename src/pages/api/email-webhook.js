@@ -28,7 +28,7 @@ export default async function handler(req, res) {
 
       // Send notification only (no content fetching to avoid rate limits)
       const { data, error } = await resend.emails.send({
-        from: 'DXTR Notifications <notif@send.dxtr.au>',
+        from: 'DXTR Internal <noreply@send.dxtr.au>',
         to: ['contact@dxtr.au'],
         subject: `📧 Reply from ${fromEmail}: ${subject}`,
         html: `

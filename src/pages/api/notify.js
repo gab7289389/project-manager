@@ -26,6 +26,7 @@ export default async function handler(req, res) {
       clientEmail: escapeHtml(rawData.clientEmail),
       revisionNote: rawData.revisionNote ? escapeHtml(rawData.revisionNote) : '',
       error: rawData.error ? escapeHtml(rawData.error) : '',
+      message: rawData.message ? escapeHtml(String(rawData.message).slice(0, 2000)).replace(/\n/g, '<br>') : '',
       files: Array.isArray(rawData.files) ? rawData.files.map(f => escapeHtml(f)) : []
     };
 
@@ -85,12 +86,36 @@ export default async function handler(req, res) {
         `;
         break;
 
+      case 'revision_sent':
+      case 'resend_sent': {
+        const isRevision = type === 'revision_sent';
+        subject = isRevision
+          ? `🔄 Revision sent to ${data.clientName} (${data.projectName})`
+          : `📎 Download link resent to ${data.clientName} (${data.projectName})`;
+        html = `
+          <div style="font-family: sans-serif; max-width: 600px;">
+            <h2 style="color: #7c3aed;">${isRevision ? '🔄 Revision sent to client' : '📎 Download link resent'}</h2>
+            <p><strong>Project:</strong> ${data.projectName}</p>
+            <p><strong>Client:</strong> ${data.clientName} (${data.clientEmail})</p>
+            <p><strong>Files:</strong></p>
+            <ul>
+              ${data.files.map(f => `<li>${f}</li>`).join('')}
+            </ul>
+            ${data.message ? `<p><strong>Message to client:</strong><br>${data.message}</p>` : ''}
+            <p style="color: #6b7280; font-size: 12px; margin-top: 20px;">
+              Sent at ${new Date().toLocaleString('en-AU', { timeZone: 'Australia/Perth' })}. You'll get a separate email once it's delivered.
+            </p>
+          </div>
+        `;
+        break;
+      }
+
       default:
         return res.status(400).json({ error: 'Unknown notification type' });
     }
 
     const { error } = await resend.emails.send({
-      from: 'DXTR Internal <internal@send.dxtr.au>',
+      from: 'DXTR Internal <noreply@send.dxtr.au>',
       to: NOTIFY_EMAILS,
       subject,
       html

@@ -51,6 +51,25 @@ const formatDueDate = (d) => {
 
 const isOverdue = (d, s) => s !== 'completed' && new Date(d) < new Date();
 
+// A project's status from its tasks and revisions. "Mark completed" by hand wins.
+const computeStatus = (project, tasks = project.tasks) => {
+  if (project.manually_completed) return 'completed';
+  const allComplete = (tasks?.length || 0) > 0 && tasks.every(t => t.completed);
+  if (allComplete) return 'completed';
+  return (project.revisions?.length || 0) > 0 ? 'revision' : 'progress';
+};
+
+// Database fields to save when the status changes (keeps the completion time right)
+const statusFields = (project, newStatus) => {
+  const fields = { status: newStatus };
+  if (newStatus === 'completed' && project.status !== 'completed') fields.completed_at = new Date().toISOString();
+  if (newStatus !== 'completed') fields.completed_at = null;
+  return fields;
+};
+
+const taskLabel = (t) => t.text.replace('Submit ', '').replace(' to client', '');
+const notify = (type, data) => db.authFetch('/api/notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type, data }) }).catch(console.error);
+
 const getServiceTypesFromTasks = (tasks) => {
   const types = new Set();
   tasks?.forEach(t => {
@@ -103,12 +122,7 @@ export default function App() {
       setClients(c || []); setServices(s || []); setEditors(e || []);
       
       // Compute status for each project based on tasks and revisions
-      const projectsWithStatus = (p || []).map(project => {
-        const allComplete = project.tasks?.every(t => t.completed) || false;
-        const hasRevisions = project.revisions?.length > 0;
-        const status = allComplete ? 'completed' : hasRevisions ? 'revision' : 'progress';
-        return { ...project, status };
-      });
+      const projectsWithStatus = (p || []).map(project => ({ ...project, status: computeStatus(project) }));
       setProjects(projectsWithStatus);
     } catch (error) { console.error('Error:', error); alert('Error loading data'); }
     finally { setLoading(false); }
@@ -216,6 +230,11 @@ function AdminPortal({ currentUserId, clients, setClients, services, setServices
   }).sort((a, b) => {
     if (a.status === 'completed' && b.status !== 'completed') return 1;
     if (b.status === 'completed' && a.status !== 'completed') return -1;
+    if (a.status === 'completed') {
+      // Completed: most recently completed at the top
+      const at = new Date(a.completed_at || a.due_date || 0), bt = new Date(b.completed_at || b.due_date || 0);
+      return bt - at;
+    }
     return new Date(a.due_date) - new Date(b.due_date);
   });
 
@@ -231,30 +250,23 @@ function AdminPortal({ currentUserId, clients, setClients, services, setServices
       t.id === taskId ? { ...t, completed: !currentValue } : t
     );
     
-    // Calculate statuses
-    const oldAllComplete = currentProject.tasks.every(t => t.completed);
-    const newAllComplete = updatedTasks.every(t => t.completed);
-    const hasRevisions = (currentProject.revisions?.length || 0) > 0;
-    
-    const oldStatus = oldAllComplete ? 'completed' : hasRevisions ? 'revision' : 'progress';
-    const newStatus = newAllComplete ? 'completed' : hasRevisions ? 'revision' : 'progress';
+    const oldStatus = currentProject.status;
+    const newStatus = computeStatus(currentProject, updatedTasks);
+    const fields = statusFields(currentProject, newStatus);
     
     // Update local state immediately
     setProjects(prev => prev.map(p => 
-      p.id !== projectId ? p : { ...p, tasks: updatedTasks, status: newStatus }
+      p.id !== projectId ? p : { ...p, ...fields, tasks: updatedTasks }
     ));
     
     try { 
       await db.updateTask(taskId, { completed: !currentValue });
-      await db.updateProject(projectId, { status: newStatus });
+      if (oldStatus !== newStatus) await db.updateProject(projectId, fields);
       
       // Send notification if status changed
       if (oldStatus !== newStatus) {
-        if (newStatus === 'completed') {
-          db.authFetch('/api/notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'project_complete', data: { projectName, clientName } }) }).catch(console.error);
-        } else if (newStatus === 'revision') {
-          db.authFetch('/api/notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'project_revision', data: { projectName, clientName } }) }).catch(console.error);
-        }
+        if (newStatus === 'completed') notify('project_complete', { projectName, clientName });
+        else if (newStatus === 'revision') notify('project_revision', { projectName, clientName });
       }
     } catch (e) { console.error(e); await refreshData(); }
   };
@@ -350,7 +362,7 @@ function AdminPortal({ currentUserId, clients, setClients, services, setServices
     try { await db.deleteFile(fileUrl); await db.updateTask(taskId, { file_name: null, file_url: null }); } catch (e) { console.error(e); await refreshData(); }
   };
 
-  const sendToClient = async (project, taskIds, client) => {
+  const sendToClient = async (project, taskIds, client, message = '') => {
     const fileNames = project.tasks.filter(t => taskIds.includes(t.id)).map(t => t.text.replace('Submit ', '').replace(' to client', ''));
     
     // Gather all emails (primary + additional)
@@ -382,7 +394,7 @@ function AdminPortal({ currentUserId, clients, setClients, services, setServices
       const res = await db.authFetch('/api/send-email', { 
         method: 'POST', 
         headers: { 'Content-Type': 'application/json' }, 
-        body: JSON.stringify({ to: allEmails, projectName: project.name, clientName: client.name, magicLinkToken: magicLink.token, files, pendingFiles, previouslySentFiles }) 
+        body: JSON.stringify({ to: allEmails, projectName: project.name, clientName: client.name, magicLinkToken: magicLink.token, expiresAt: magicLink.expires_at, files, pendingFiles, previouslySentFiles, message, isRevision: project.tasks.some(t => taskIds.includes(t.id) && t.revision_id) }) 
       });
       
       const resData = await res.json();
@@ -395,23 +407,26 @@ function AdminPortal({ currentUserId, clients, setClients, services, setServices
       
       // Update tasks to sent/completed
       const updatedTasks = project.tasks.map(t => taskIds.includes(t.id) ? { ...t, sent: true, completed: true } : t);
-      const allComplete = updatedTasks.every(t => t.completed);
-      const hasRevisions = (project.revisions?.length || 0) > 0;
-      const newStatus = allComplete ? 'completed' : hasRevisions ? 'revision' : 'progress';
+      const newStatus = computeStatus(project, updatedTasks);
+      const fields = statusFields(project, newStatus);
       
       // Update local state with new status
-      setProjects(prev => prev.map(p => p.id !== project.id ? p : { ...p, tasks: updatedTasks, status: newStatus }));
+      setProjects(prev => prev.map(p => p.id !== project.id ? p : { ...p, ...fields, tasks: updatedTasks }));
       
       // Save to database
       await Promise.all(taskIds.map(id => db.updateTask(id, { sent: true, completed: true, sent_at: new Date().toISOString() })));
-      await db.updateProject(project.id, { status: newStatus });
+      if (newStatus !== project.status) await db.updateProject(project.id, fields);
       
-      // NOTE: Success notification is sent via webhook when email.delivered is received
-      // This ensures we only notify on actual successful delivery
+      // NOTE: The delivery receipt comes from the Resend webhook (email.delivered).
+      // Revisions also get an email to us straight away when they go out.
+      const revisionFiles = project.tasks.filter(t => taskIds.includes(t.id) && t.revision_id).map(taskLabel);
+      if (revisionFiles.length) {
+        notify('revision_sent', { projectName: project.name, clientName: client.name, clientEmail: allEmails.join(', '), files: revisionFiles, message });
+      }
       
       // Send completed notification if all tasks are done
-      if (newStatus === 'completed') {
-        db.authFetch('/api/notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'project_complete', data: { projectName: project.name, clientName: client.name } }) }).catch(console.error);
+      if (newStatus === 'completed' && project.status !== 'completed') {
+        notify('project_complete', { projectName: project.name, clientName: client.name });
       }
       
       return true;
@@ -426,7 +441,7 @@ function AdminPortal({ currentUserId, clients, setClients, services, setServices
   };
   
   // Resend all sent files to client (for expired links)
-  const resendToClient = async (project, client) => {
+  const resendToClient = async (project, client, message = '') => {
     const sentTasks = project.tasks.filter(t => t.is_client_task && t.sent && t.file_url);
     const fileNames = sentTasks.map(t => t.text.replace('Submit ', '').replace(' to client', ''));
     
@@ -454,7 +469,7 @@ function AdminPortal({ currentUserId, clients, setClients, services, setServices
       const files = sentTasks.map(t => ({ type: t.text.replace('Submit ', '').replace(' to client', ''), name: t.file_name }));
       const pendingFiles = project.tasks.filter(t => t.is_client_task && !t.file_url).map(t => ({ type: t.text.replace('Submit ', '').replace(' to client', '') }));
       
-      const res = await db.authFetch('/api/send-email', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ to: allEmails, projectName: project.name, clientName: client.name, magicLinkToken: magicLink.token, files, pendingFiles, previouslySentFiles: [], isResend: true }) });
+      const res = await db.authFetch('/api/send-email', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ to: allEmails, projectName: project.name, clientName: client.name, magicLinkToken: magicLink.token, expiresAt: magicLink.expires_at, files, pendingFiles, previouslySentFiles: [], isResend: true, message }) });
       
       const resData = await res.json();
       
@@ -464,7 +479,8 @@ function AdminPortal({ currentUserId, clients, setClients, services, setServices
         throw new Error(`${errorMsg} (${errorType})`);
       }
       
-      // NOTE: Success notification sent via webhook on email.delivered
+      // Tell us straight away that a resend went out (delivery receipt still comes via the webhook)
+      notify('resend_sent', { projectName: project.name, clientName: client.name, clientEmail: allEmails.join(', '), files: fileNames, message });
       return true;
     } catch (e) { 
       console.error('Resend error:', e); 
@@ -563,6 +579,57 @@ function AdminPortal({ currentUserId, clients, setClients, services, setServices
     try { await db.deleteProject(projectId); } catch (e) { console.error(e); await refreshData(); }
   };
 
+  // Save a project's new task list and status after tasks were added or removed
+  const applyTaskChange = async (project, newTasks, extra = {}) => {
+    const newStatus = computeStatus(project, newTasks);
+    const fields = newStatus !== project.status ? { ...extra, ...statusFields(project, newStatus) } : extra;
+    setProjects(prev => prev.map(p => p.id !== project.id ? p : { ...p, ...fields, tasks: newTasks }));
+    if (Object.keys(fields).length) await db.updateProject(project.id, fields);
+  };
+
+  // Add tasks after the project was made (from a service, or a custom task)
+  const addTasks = async (projectId, tasks, newServices) => {
+    const project = projects.find(p => p.id === projectId);
+    if (!project || !tasks.length) return;
+    try {
+      const created = await db.createTasks(projectId, tasks);
+      const extra = {};
+      if (newServices?.length) {
+        extra.services = [...new Set([...(project.services || []), ...newServices])];
+        extra.service_types = [...new Set([...(project.service_types || []), ...tasks.map(t => t.text.match(/Submit (.+?) to (editor|client)/i)?.[1]).filter(Boolean)])];
+      }
+      await applyTaskChange(project, [...(project.tasks || []), ...created], extra);
+    } catch (e) { console.error(e); alert('Could not add the task: ' + e.message); await refreshData(); }
+  };
+
+  const deleteTask = async (projectId, task) => {
+    const project = projects.find(p => p.id === projectId);
+    if (!project) return;
+    try {
+      await db.deleteTask(task.id);
+      if (task.file_url && task.file_url !== 'uploading') {
+        // Remove the uploaded file(s) too; a leftover file is harmless if this fails
+        const urls = task.file_url.startsWith('[') ? JSON.parse(task.file_url) : [task.file_url];
+        for (const u of urls) db.deleteFile(u).catch(console.error);
+      }
+      await applyTaskChange(project, project.tasks.filter(t => t.id !== task.id));
+    } catch (e) { console.error(e); alert('Could not delete the task: ' + e.message); await refreshData(); }
+  };
+
+  // Manual override: mark a project completed whatever its tasks say, or undo it
+  const setManuallyCompleted = async (project, value) => {
+    const updated = { ...project, manually_completed: value };
+    const newStatus = computeStatus(updated);
+    const fields = { manually_completed: value, ...statusFields(project, newStatus) };
+    setProjects(prev => prev.map(p => p.id !== project.id ? p : { ...p, ...fields }));
+    try {
+      await db.updateProject(project.id, fields);
+      if (newStatus === 'completed' && project.status !== 'completed') {
+        notify('project_complete', { projectName: project.name, clientName: (project.client || getClient(project.client_id))?.name || 'Unknown' });
+      }
+    } catch (e) { console.error(e); alert('Could not save: ' + e.message); await refreshData(); }
+  };
+
   // Optimistic project create with double-tap prevention
   const createProject = async (projectData, tasks) => {
     if (creatingProject) return; // Prevent double-tap
@@ -634,7 +701,7 @@ function AdminPortal({ currentUserId, clients, setClients, services, setServices
                       </div>
                       <div className="flex items-center gap-1 sm:gap-2 flex-shrink-0">
                         <span className="text-xs text-gray-500">{completedCount}/{totalCount}</span>
-                        <span className={`text-xs px-2 py-0.5 rounded-full ${project.status === 'completed' ? 'bg-green-100 text-green-700' : project.status === 'revision' ? 'bg-red-100 text-red-700' : 'bg-yellow-100 text-yellow-700'}`}>{project.status === 'completed' ? 'Completed' : project.status === 'revision' ? 'Revision' : 'Active'}</span>
+                        <span className={`text-xs px-2 py-0.5 rounded-full ${project.status === 'completed' ? 'bg-green-100 text-green-700' : project.status === 'revision' ? 'bg-red-100 text-red-700' : 'bg-yellow-100 text-yellow-700'}`}>{project.status === 'completed' ? (project.manually_completed ? 'Completed (manual)' : 'Completed') : project.status === 'revision' ? 'Revision' : 'Active'}</span>
                         {project.status !== 'completed' && <span className={`text-xs px-2 py-0.5 rounded-full ${isOverdue(project.due_date, project.status) ? 'bg-red-500 text-white' : 'bg-gray-100'}`}>{formatDueDate(project.due_date)}</span>}
                         <span className={`${isExp ? 'rotate-180' : ''} transition-transform`}>▼</span>
                       </div>
@@ -646,12 +713,12 @@ function AdminPortal({ currentUserId, clients, setClients, services, setServices
                           <div><div className="flex justify-between mb-2"><span className="font-medium text-gray-600">Revisions</span><button onClick={() => setModal({ type: 'addRevision', project, serviceTypes })} className="text-purple-600 text-xs">+ Add</button></div>{project.revisions?.map(r => <div key={r.id} className="flex items-center gap-1 mb-1"><p className="text-xs flex-1"><span className="text-purple-600">{r.type}:</span> {r.note}</p><button onClick={() => setModal({ type: 'editRevision', project, revision: r, serviceTypes })} className="text-xs hover:bg-gray-200 p-1 rounded">✏️</button></div>)}{!project.revisions?.length && <p className="text-gray-400 text-xs italic">None</p>}</div>
                           <div><div className="flex justify-between mb-2"><span className="font-medium text-gray-600">Client Notes</span><button onClick={() => setModal({ type: 'editNotes', client })} className="text-purple-600 text-xs">Edit</button></div><p className="text-xs text-gray-500">{client?.notes || 'No notes'}</p></div>
                         </div>
-                        <div className="p-3 sm:p-4 border-t bg-blue-50"><h4 className="font-medium text-sm mb-3">🎬 Editor Tasks</h4><div className="space-y-2">{editorTasks.map(t => <label key={t.id} className="flex items-center gap-3 p-2 bg-white rounded-lg border cursor-pointer"><input type="checkbox" checked={t.completed} onChange={() => toggleTask(project.id, t.id, t.completed)} className="w-4 h-4" /><span className={t.completed ? 'line-through text-gray-400' : ''}>{t.text}</span></label>)}</div></div>
+                        <div className="p-3 sm:p-4 border-t bg-blue-50"><div className="flex justify-between items-center mb-3"><h4 className="font-medium text-sm">🎬 Editor Tasks</h4><button onClick={() => setModal({ type: 'addTask', project })} className="text-purple-600 text-xs font-medium">+ Add task</button></div><div className="space-y-2">{editorTasks.map(t => <div key={t.id} className="flex items-center gap-2 p-2 bg-white rounded-lg border"><label className="flex items-center gap-3 flex-1 cursor-pointer"><input type="checkbox" checked={t.completed} onChange={() => toggleTask(project.id, t.id, t.completed)} className="w-4 h-4" /><span className={t.completed ? 'line-through text-gray-400' : ''}>{t.text}</span></label><button title="Delete task" onClick={() => setModal({ type: 'deleteTask', project, task: t })} className="text-gray-400 hover:text-red-500 text-sm px-1">🗑️</button></div>)}{!editorTasks.length && <p className="text-gray-400 text-xs italic">No editor tasks</p>}</div></div>
                         <div className="p-3 sm:p-4 border-t bg-purple-50">
                           <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-2 mb-3">
                             <h4 className="font-medium text-sm">📧 Submit to Client</h4>
                             <div className="flex gap-2">
-                              {clientTasks.some(t => t.sent) && <button onClick={() => { if(confirm('Resend all files? This creates a new magic link.')) resendToClient(project, client); }} className="bg-blue-600 text-white px-3 py-1.5 rounded-lg text-xs">🔄 Resend All</button>}
+                              {clientTasks.some(t => t.sent) && <button onClick={() => setModal({ type: 'resend', project, client })} className="bg-blue-600 text-white px-3 py-1.5 rounded-lg text-xs">🔄 Resend All</button>}
                               {readyToSend.length > 0 && <button onClick={() => setModal({ type: 'sendToClient', project, tasks: readyToSend, client })} className="bg-green-600 text-white px-3 py-1.5 rounded-lg text-xs">📤 Send {readyToSend.length} File{readyToSend.length > 1 ? 's' : ''}</button>}
                             </div>
                           </div>
@@ -660,7 +727,7 @@ function AdminPortal({ currentUserId, clients, setClients, services, setServices
                             const uploadKey = `${project.id}-${t.id}`;
                             const progress = uploadProgress[uploadKey];
                             return (<div key={t.id} className={`p-3 rounded-lg border-2 ${t.sent ? 'bg-green-50 border-green-300' : t.file_url ? 'bg-yellow-50 border-yellow-300' : 'bg-white border-gray-200'}`}>
-                              <div className="flex justify-between mb-2"><span className="font-medium text-sm">{label}</span>{t.sent && <span className="text-green-600 text-xs">✓ Sent</span>}{t.file_url && t.file_url !== 'uploading' && !t.sent && <span className="text-yellow-600 text-xs">Ready</span>}{t.file_url === 'uploading' && <span className="text-blue-600 text-xs">Uploading...</span>}</div>
+                              <div className="flex justify-between items-center gap-2 mb-2"><span className="font-medium text-sm flex-1">{label}</span>{t.sent && <span className="text-green-600 text-xs">✓ Sent</span>}{t.file_url && t.file_url !== 'uploading' && !t.sent && <span className="text-yellow-600 text-xs">Ready</span>}{t.file_url === 'uploading' && <span className="text-blue-600 text-xs">Uploading...</span>}{t.file_url !== 'uploading' && <button title="Delete task" onClick={() => setModal({ type: 'deleteTask', project, task: t })} className="text-gray-400 hover:text-red-500 text-sm">🗑️</button>}</div>
                               {t.sent ? (
                                 <div>
                                   <p className="text-sm text-green-600 mb-2">📎 {t.file_name}</p>
@@ -706,8 +773,16 @@ function AdminPortal({ currentUserId, clients, setClients, services, setServices
                               )}
                             </div>);
                           })}</div>
+                          {!clientTasks.length && <p className="text-gray-400 text-xs italic">No client tasks. Use "+ Add task" above to add one.</p>}
                         </div>
-                        <div className="p-3 border-t bg-gray-50 flex justify-end"><button onClick={() => setModal({ type: 'deleteProject', project })} className="text-xs text-red-500">🗑️ Delete Project</button></div>
+                        <div className="p-3 border-t bg-gray-50 flex flex-wrap justify-between items-center gap-2">
+                          {project.manually_completed
+                            ? <button onClick={() => setManuallyCompleted(project, false)} className="text-xs text-gray-600 border rounded-lg px-3 py-1.5 bg-white">↩️ Undo "mark completed"</button>
+                            : project.status !== 'completed'
+                              ? <button onClick={() => { if (confirm(`Mark "${project.name}" as completed? Any unticked tasks stay as they are.`)) setManuallyCompleted(project, true); }} className="text-xs text-green-700 border border-green-300 rounded-lg px-3 py-1.5 bg-white">✅ Mark completed</button>
+                              : <span />}
+                          <button onClick={() => setModal({ type: 'deleteProject', project })} className="text-xs text-red-500">🗑️ Delete Project</button>
+                        </div>
                       </div>
                     )}
                   </div>
@@ -728,7 +803,10 @@ function AdminPortal({ currentUserId, clients, setClients, services, setServices
       {modal?.type === 'editRevision' && <EditRevisionModal revision={modal.revision} serviceTypes={modal.serviceTypes} onClose={() => setModal(null)} onSave={async (d) => { await updateRevision(modal.revision.id, d); setModal(null); }} onDelete={async () => { await deleteRevision(modal.revision.id); setModal(null); }} />}
       {modal?.type === 'editNotes' && <EditNotesModal client={modal.client} onClose={() => setModal(null)} onSave={async (n) => { await updateClientNotes(modal.client.id, n); setModal(null); }} />}
       {modal?.type === 'deleteProject' && <DeleteProjectModal project={modal.project} onClose={() => setModal(null)} onDelete={async () => { await deleteProject(modal.project.id); setModal(null); }} />}
-      {modal?.type === 'sendToClient' && <SendToClientModal project={modal.project} tasks={modal.tasks} client={modal.client} onClose={() => setModal(null)} onSend={async (ids) => { const ok = await sendToClient(modal.project, ids, modal.client); if (ok) setModal(null); }} />}
+      {modal?.type === 'sendToClient' && <SendToClientModal project={modal.project} tasks={modal.tasks} client={modal.client} onClose={() => setModal(null)} onSend={async (ids, message) => sendToClient(modal.project, ids, modal.client, message)} />}
+      {modal?.type === 'resend' && <SendToClientModal resend project={modal.project} tasks={modal.project.tasks.filter(t => t.is_client_task && t.sent && t.file_url)} client={modal.client} onClose={() => setModal(null)} onSend={async (_ids, message) => resendToClient(modal.project, modal.client, message)} />}
+      {modal?.type === 'addTask' && <AddTaskModal project={modal.project} services={services} onClose={() => setModal(null)} onSave={async (tasks, newServices) => { await addTasks(modal.project.id, tasks, newServices); setModal(null); }} />}
+      {modal?.type === 'deleteTask' && <DeleteTaskModal task={modal.task} onClose={() => setModal(null)} onDelete={async () => { await deleteTask(modal.project.id, modal.task); setModal(null); }} />}
     </div>
   );
 }
@@ -1004,7 +1082,7 @@ function EditProjectModal({ project, clients, services, onClose, onSave }) {
     client_id: project.client_id,
     services: project.services || []
   });
-  return <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"><div className="bg-white rounded-2xl max-w-md w-full max-h-[90vh] overflow-auto"><div className="p-4 border-b flex justify-between"><h2 className="text-lg font-bold">Edit Project</h2><button onClick={onClose} className="text-2xl text-gray-400">&times;</button></div><div className="p-4 space-y-4"><div><label className="block text-sm font-medium mb-1">Name</label><input value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} className="w-full border rounded-lg px-3 py-2" /></div><div><label className="block text-sm font-medium mb-1">Due Date</label><input type="date" value={form.due_date} onChange={e => setForm({ ...form, due_date: e.target.value })} className="w-full border rounded-lg px-3 py-2" /></div><div><label className="block text-sm font-medium mb-1">Client</label><select value={form.client_id || ''} onChange={e => setForm({ ...form, client_id: e.target.value || null })} className={`w-full border rounded-lg px-3 py-2 ${!form.client_id ? 'border-red-300 bg-red-50' : ''}`}><option value="">Select client...</option>{clients.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select>{!form.client_id && <p className="text-xs text-red-500 mt-1">⚠️ Please assign a client</p>}</div><div><label className="block text-sm font-medium mb-2">Services</label><div className="grid grid-cols-2 gap-2 max-h-40 overflow-auto">{services.map(s => <label key={s.id} className={`flex items-center gap-2 p-2 rounded-lg border-2 cursor-pointer text-sm ${form.services.includes(s.name) ? 'border-purple-400 bg-purple-50' : 'border-gray-200'}`}><input type="checkbox" checked={form.services.includes(s.name)} onChange={e => setForm({ ...form, services: e.target.checked ? [...form.services, s.name] : form.services.filter(x => x !== s.name) })} className="w-4 h-4" /><span>{s.name}</span></label>)}</div><p className="text-xs text-gray-400 mt-1">Note: Changing services won't add/remove tasks</p></div><button onClick={() => onSave(form)} className="w-full bg-purple-600 text-white py-3 rounded-lg font-medium">Save</button></div></div></div>;
+  return <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"><div className="bg-white rounded-2xl max-w-md w-full max-h-[90vh] overflow-auto"><div className="p-4 border-b flex justify-between"><h2 className="text-lg font-bold">Edit Project</h2><button onClick={onClose} className="text-2xl text-gray-400">&times;</button></div><div className="p-4 space-y-4"><div><label className="block text-sm font-medium mb-1">Name</label><input value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} className="w-full border rounded-lg px-3 py-2" /></div><div><label className="block text-sm font-medium mb-1">Due Date</label><input type="date" value={form.due_date} onChange={e => setForm({ ...form, due_date: e.target.value })} className="w-full border rounded-lg px-3 py-2" /></div><div><label className="block text-sm font-medium mb-1">Client</label><select value={form.client_id || ''} onChange={e => setForm({ ...form, client_id: e.target.value || null })} className={`w-full border rounded-lg px-3 py-2 ${!form.client_id ? 'border-red-300 bg-red-50' : ''}`}><option value="">Select client...</option>{clients.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select>{!form.client_id && <p className="text-xs text-red-500 mt-1">⚠️ Please assign a client</p>}</div><div><label className="block text-sm font-medium mb-2">Services</label><div className="grid grid-cols-2 gap-2 max-h-40 overflow-auto">{services.map(s => <label key={s.id} className={`flex items-center gap-2 p-2 rounded-lg border-2 cursor-pointer text-sm ${form.services.includes(s.name) ? 'border-purple-400 bg-purple-50' : 'border-gray-200'}`}><input type="checkbox" checked={form.services.includes(s.name)} onChange={e => setForm({ ...form, services: e.target.checked ? [...form.services, s.name] : form.services.filter(x => x !== s.name) })} className="w-4 h-4" /><span>{s.name}</span></label>)}</div><p className="text-xs text-gray-400 mt-1">To add a service's tasks, use "+ Add task" on the project</p></div><button onClick={() => onSave(form)} className="w-full bg-purple-600 text-white py-3 rounded-lg font-medium">Save</button></div></div></div>;
 }
 
 function AddRevisionModal({ serviceTypes, onClose, onSave }) {
@@ -1029,13 +1107,89 @@ function DeleteProjectModal({ project, onClose, onDelete }) {
   return <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"><div className="bg-white rounded-2xl max-w-md w-full"><div className="p-4 border-b bg-red-50"><h2 className="text-lg font-bold text-red-700">⚠️ Delete Project</h2></div><div className="p-4 space-y-4"><div className="bg-red-100 border border-red-300 rounded-lg p-3 text-sm text-red-800"><p className="font-bold mb-2">Permanently delete:</p><p>• "{project.name}"</p><p>• {project.tasks?.length || 0} tasks</p><p>• All uploaded files</p></div><div><label className="block text-sm mb-1">Type "DELETE" to confirm:</label><input value={confirm} onChange={e => setConfirm(e.target.value)} className="w-full border border-red-300 rounded-lg px-3 py-2" /></div><div className="flex gap-3"><button onClick={onClose} className="flex-1 border py-2 rounded-lg">Cancel</button><button onClick={onDelete} disabled={confirm !== 'DELETE'} className="flex-1 bg-red-600 text-white py-2 rounded-lg disabled:opacity-50">Delete</button></div></div></div></div>;
 }
 
-function SendToClientModal({ project, tasks, client, onClose, onSend }) {
+function SendToClientModal({ project, tasks, client, onClose, onSend, resend = false }) {
   const [selected, setSelected] = useState(tasks.reduce((a, t) => ({ ...a, [t.id]: true }), {}));
+  const [message, setMessage] = useState('');
   const [sending, setSending] = useState(false);
   const [sent, setSent] = useState(false);
-  const ids = tasks.filter(t => selected[t.id]).map(t => t.id);
-  const send = async () => { setSending(true); await onSend(ids); setSending(false); setSent(true); };
-  if (sent) return <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"><div className="bg-white rounded-2xl max-w-md w-full p-8 text-center"><p className="text-6xl mb-4">✅</p><p className="text-xl font-bold text-green-700">Email Sent!</p><p className="text-gray-500">Magic link sent to {client?.email}</p><button onClick={onClose} className="mt-4 bg-purple-600 text-white px-6 py-2 rounded-lg">Done</button></div></div>;
+  const ids = resend ? tasks.map(t => t.id) : tasks.filter(t => selected[t.id]).map(t => t.id);
+  const send = async () => {
+    setSending(true);
+    const ok = await onSend(ids, message.trim());
+    setSending(false);
+    if (ok) setSent(true);
+  };
   const allEmails = [client?.email, ...(client?.additional_emails || [])].filter(Boolean);
-  return <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"><div className="bg-white rounded-2xl max-w-lg w-full"><div className="p-4 border-b bg-green-50"><h2 className="text-lg font-bold text-green-700">📤 Send to Client</h2></div><div className="p-4 space-y-4"><div className="bg-gray-50 rounded-lg p-3 text-sm"><p><strong>Project:</strong> {project.name}</p><p><strong>To:</strong> {client?.email}{client?.additional_emails?.length > 0 && <span className="text-gray-500"> + {client.additional_emails.length} more</span>}</p>{client?.additional_emails?.length > 0 && <div className="mt-1 flex flex-wrap gap-1">{client.additional_emails.map(e => <span key={e} className="text-xs bg-purple-100 text-purple-700 px-2 py-0.5 rounded-full">{e}</span>)}</div>}</div><div className="space-y-2 max-h-48 overflow-auto">{tasks.map(t => <label key={t.id} className={`flex items-center gap-3 p-3 rounded-lg border-2 cursor-pointer ${selected[t.id] ? 'border-green-400 bg-green-50' : 'border-gray-200'}`}><input type="checkbox" checked={selected[t.id]} onChange={() => setSelected({ ...selected, [t.id]: !selected[t.id] })} className="w-4 h-4" /><div><p className="font-medium text-sm">{t.text.replace('Submit ', '').replace(' to client', '')}</p><p className="text-xs text-gray-500">📎 {t.file_name}</p></div></label>)}</div><div className="bg-blue-50 border border-blue-200 rounded-lg p-3 text-sm text-blue-800">📧 Email will be sent to {allEmails.length} recipient{allEmails.length > 1 ? 's' : ''}</div><div className="flex gap-3"><button onClick={onClose} className="flex-1 border py-2 rounded-lg">Cancel</button><button onClick={send} disabled={!ids.length || sending} className="flex-1 bg-green-600 text-white py-2 rounded-lg disabled:opacity-50">{sending ? '⏳ Sending...' : `Send ${ids.length} File${ids.length > 1 ? 's' : ''}`}</button></div></div></div></div>;
+  if (sent) return <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"><div className="bg-white rounded-2xl max-w-md w-full p-8 text-center"><p className="text-6xl mb-4">✅</p><p className="text-xl font-bold text-green-700">Email Sent!</p><p className="text-gray-500">{resend ? 'New download link' : 'Download link'} sent to {allEmails.join(', ')}</p><button onClick={onClose} className="mt-4 bg-purple-600 text-white px-6 py-2 rounded-lg">Done</button></div></div>;
+  return (
+    <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"><div className="bg-white rounded-2xl max-w-lg w-full max-h-[90vh] overflow-auto">
+      <div className={`p-4 border-b ${resend ? 'bg-blue-50' : 'bg-green-50'}`}><h2 className={`text-lg font-bold ${resend ? 'text-blue-700' : 'text-green-700'}`}>{resend ? '🔄 Resend all files' : '📤 Send to Client'}</h2></div>
+      <div className="p-4 space-y-4">
+        <div className="bg-gray-50 rounded-lg p-3 text-sm"><p><strong>Project:</strong> {project.name}</p><p><strong>To:</strong> {client?.email}{client?.additional_emails?.length > 0 && <span className="text-gray-500"> + {client.additional_emails.length} more</span>}</p>{client?.additional_emails?.length > 0 && <div className="mt-1 flex flex-wrap gap-1">{client.additional_emails.map(e => <span key={e} className="text-xs bg-purple-100 text-purple-700 px-2 py-0.5 rounded-full">{e}</span>)}</div>}</div>
+        {resend
+          ? <div className="space-y-1 max-h-48 overflow-auto">{tasks.map(t => <p key={t.id} className="text-sm p-2 rounded-lg border bg-gray-50">📎 {taskLabel(t)}</p>)}<p className="text-xs text-gray-500 pt-1">The client gets a fresh link to all the files above. Older links keep working until they expire.</p></div>
+          : <div className="space-y-2 max-h-48 overflow-auto">{tasks.map(t => <label key={t.id} className={`flex items-center gap-3 p-3 rounded-lg border-2 cursor-pointer ${selected[t.id] ? 'border-green-400 bg-green-50' : 'border-gray-200'}`}><input type="checkbox" checked={!!selected[t.id]} onChange={() => setSelected({ ...selected, [t.id]: !selected[t.id] })} className="w-4 h-4" /><div><p className="font-medium text-sm">{taskLabel(t)}</p><p className="text-xs text-gray-500">📎 {t.file_name}</p></div></label>)}</div>}
+        <div>
+          <label className="block text-sm font-medium mb-1">Message to the client <span className="text-gray-400 font-normal">(optional)</span></label>
+          <textarea value={message} onChange={e => setMessage(e.target.value)} rows={3} maxLength={2000} placeholder="e.g. Here are the photos with the sky replacement you asked for." className="w-full border rounded-lg px-3 py-2 text-sm" />
+          <p className="text-xs text-gray-400 mt-1">Shown near the top of the email.</p>
+        </div>
+        <div className="bg-blue-50 border border-blue-200 rounded-lg p-3 text-sm text-blue-800">📧 Email will be sent to {allEmails.length} recipient{allEmails.length > 1 ? 's' : ''}</div>
+        <div className="flex gap-3"><button onClick={onClose} className="flex-1 border py-2 rounded-lg">Cancel</button><button onClick={send} disabled={!ids.length || sending} className={`flex-1 text-white py-2 rounded-lg disabled:opacity-50 ${resend ? 'bg-blue-600' : 'bg-green-600'}`}>{sending ? '⏳ Sending...' : resend ? 'Resend' : `Send ${ids.length} File${ids.length > 1 ? 's' : ''}`}</button></div>
+      </div>
+    </div></div>
+  );
+}
+
+function AddTaskModal({ project, services, onClose, onSave }) {
+  const [mode, setMode] = useState('service');
+  const [serviceName, setServiceName] = useState('');
+  const [custom, setCustom] = useState({ text: '', kind: 'client' });
+  const [saving, setSaving] = useState(false);
+  const serviceTasks = services.find(s => s.name === serviceName)?.tasks || [];
+  const toTask = (text) => ({ text, is_editor_task: text.toLowerCase().includes('editor'), is_client_task: text.toLowerCase().includes('client') });
+  const save = async () => {
+    let tasks = [];
+    let newServices = [];
+    if (mode === 'service') {
+      if (!serviceTasks.length) { alert('Pick a service'); return; }
+      tasks = serviceTasks.map(toTask);
+      newServices = [serviceName];
+    } else {
+      const name = custom.text.trim();
+      if (!name) { alert('Type what needs submitting'); return; }
+      // Same wording as service tasks, so the client email and status logic recognise it
+      const text = custom.kind === 'both' ? null : `Submit ${name} to ${custom.kind}`;
+      tasks = text ? [toTask(text)] : [toTask(`Submit ${name} to editor`), toTask(`Submit ${name} to client`)];
+    }
+    setSaving(true);
+    try { await onSave(tasks, newServices); } finally { setSaving(false); }
+  };
+  const preview = mode === 'service' ? serviceTasks : custom.text.trim() ? (custom.kind === 'both' ? [`Submit ${custom.text.trim()} to editor`, `Submit ${custom.text.trim()} to client`] : [`Submit ${custom.text.trim()} to ${custom.kind}`]) : [];
+  return (
+    <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"><div className="bg-white rounded-2xl max-w-md w-full max-h-[90vh] overflow-auto">
+      <div className="p-4 border-b flex justify-between"><h2 className="text-lg font-bold">Add task to {project.name}</h2><button onClick={onClose} className="text-2xl text-gray-400">&times;</button></div>
+      <div className="p-4 space-y-4">
+        <div className="flex gap-2">
+          <button onClick={() => setMode('service')} className={`flex-1 py-2 rounded-lg text-sm border-2 ${mode === 'service' ? 'border-purple-400 bg-purple-50 font-medium' : 'border-gray-200'}`}>Add a service</button>
+          <button onClick={() => setMode('custom')} className={`flex-1 py-2 rounded-lg text-sm border-2 ${mode === 'custom' ? 'border-purple-400 bg-purple-50 font-medium' : 'border-gray-200'}`}>One-off task</button>
+        </div>
+        {mode === 'service' ? (
+          <div><label className="block text-sm font-medium mb-1">Service</label><select value={serviceName} onChange={e => setServiceName(e.target.value)} className="w-full border rounded-lg px-3 py-2"><option value="">Select...</option>{services.map(s => <option key={s.id} value={s.name}>{s.name}{project.services?.includes(s.name) ? ' (already on this project)' : ''}</option>)}</select></div>
+        ) : (
+          <>
+            <div><label className="block text-sm font-medium mb-1">What needs submitting?</label><input value={custom.text} onChange={e => setCustom({ ...custom, text: e.target.value })} placeholder="e.g. Twilight Photos" className="w-full border rounded-lg px-3 py-2" /></div>
+            <div><label className="block text-sm font-medium mb-1">Who is it for?</label><select value={custom.kind} onChange={e => setCustom({ ...custom, kind: e.target.value })} className="w-full border rounded-lg px-3 py-2"><option value="client">Client (upload and send to client)</option><option value="editor">Editor (tick-off task)</option><option value="both">Both</option></select></div>
+          </>
+        )}
+        {preview.length > 0 && <div className="bg-blue-50 border border-blue-200 rounded-lg p-3"><p className="text-sm font-medium text-blue-800 mb-2">📋 This will add:</p><ul className="text-xs text-blue-700 space-y-1">{preview.map((t, i) => <li key={i}>• {t}</li>)}</ul></div>}
+        <button onClick={save} disabled={saving} className="w-full bg-purple-600 text-white py-3 rounded-lg font-medium disabled:opacity-50">{saving ? 'Adding...' : 'Add'}</button>
+      </div>
+    </div></div>
+  );
+}
+
+function DeleteTaskModal({ task, onClose, onDelete }) {
+  const [busy, setBusy] = useState(false);
+  return <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"><div className="bg-white rounded-2xl max-w-md w-full"><div className="p-4 border-b bg-red-50"><h2 className="text-lg font-bold text-red-700">🗑️ Delete task</h2></div><div className="p-4 space-y-4"><p>Delete <strong>{task.text}</strong>?</p>{task.file_url && <p className="text-sm text-red-600">The file uploaded to this task ({task.file_name}) will be deleted too.</p>}{task.sent && <p className="text-sm text-gray-500">This was already sent. Download links the client already has will stop showing it.</p>}<div className="flex gap-3"><button onClick={onClose} className="flex-1 border py-2 rounded-lg">Cancel</button><button disabled={busy} onClick={async () => { setBusy(true); await onDelete(); }} className="flex-1 bg-red-600 text-white py-2 rounded-lg disabled:opacity-50">Delete</button></div></div></div></div>;
 }

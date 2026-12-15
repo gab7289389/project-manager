@@ -14,7 +14,10 @@ export default async function handler(req, res) {
   }
 
   try {
-    const { to, projectName: rawProjectName, clientName: rawClientName, magicLinkToken, files, pendingFiles, previouslySentFiles, isResend: isResendEmail } = req.body;
+    const { to, projectName: rawProjectName, clientName: rawClientName, magicLinkToken, expiresAt, files, pendingFiles, previouslySentFiles, isResend: isResendEmail, isRevision, message: rawMessage } = req.body;
+    // Optional personal note from us, shown near the top of the email
+    const message = typeof rawMessage === 'string' ? rawMessage.trim().slice(0, 2000) : '';
+    const messageHtml = escapeHtml(message).replace(/\n/g, '<br>');
     // Plain-text versions for the subject line and text email, escaped versions for HTML
     const projectName = rawProjectName;
     const clientName = rawClientName;
@@ -70,7 +73,14 @@ export default async function handler(req, res) {
     
     const subject = isResendEmail 
       ? `📎 Download link renewed: ${projectName}`
-      : `Your files are ready: ${projectName}`;
+      : isRevision
+        ? `Revised files ready: ${projectName}`
+        : `Your files are ready: ${projectName}`;
+
+    // Links last 3 months; show the real date when we have it
+    const expiry = expiresAt ? new Date(expiresAt) : new Date(Date.now() + 90 * 86400000);
+    const expiryText = `This link works until ${expiry.toLocaleDateString('en-AU', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Australia/Perth' })}.`;
+    const noReplyText = "This email comes from a no-reply address, so replies may not be seen. For questions, email us at contact@dxtr.au.";
     
     const headerText = isResendEmail 
       ? '📁 New Download Link'
@@ -78,10 +88,12 @@ export default async function handler(req, res) {
     
     const introText = isResendEmail
       ? `Here's a fresh download link for your files for <strong>${projectNameHtml}</strong>:`
-      : `Your files for <strong>${projectNameHtml}</strong> are ready for download:`;
+      : isRevision
+        ? `Your revised files for <strong>${projectNameHtml}</strong> are ready for download:`
+        : `Your files for <strong>${projectNameHtml}</strong> are ready for download:`;
 
     const { data, error } = await resend.emails.send({
-      from: 'DXTR Notifications <notif@send.dxtr.au>',
+      from: 'DXTR <noreply@send.dxtr.au>',
       replyTo: ['contact@dxtr.au'],
       to: recipients,
       subject,
@@ -97,10 +109,20 @@ export default async function handler(req, res) {
             <h1 style="color: white; margin: 0; font-size: 24px;">${headerText}</h1>
           </div>
           
+          <div style="background: #fef3c7; border: 1px solid #f59e0b; padding: 10px 15px; margin: 0; font-size: 13px; color: #92400e;">
+            <strong>Please don't reply to this email.</strong> It's sent from a no-reply address. Questions? Email <a href="mailto:contact@dxtr.au" style="color: #7c3aed;">contact@dxtr.au</a>.
+          </div>
+
           <div style="background: #f9fafb; padding: 30px; border: 1px solid #e5e7eb; border-top: none; border-radius: 0 0 12px 12px;">
             <p style="margin-top: 0;">Hi ${clientNameHtml},</p>
             
             <p>${introText}</p>
+            
+            ${message ? `
+            <div style="background: white; padding: 15px; border-radius: 8px; border-left: 4px solid #7c3aed; margin: 20px 0;">
+              <p style="margin: 0;">${messageHtml}</p>
+            </div>
+            ` : ''}
             
             ${newFileList ? `
             <div style="background: white; padding: 15px; border-radius: 8px; border: 1px solid #10b981; margin: 20px 0;">
@@ -129,12 +151,12 @@ export default async function handler(req, res) {
             </a>
             
             <p style="color: #6b7280; font-size: 14px; margin-top: 30px;">
-              This link will expire in 7 days.
+              ${expiryText}
             </p>
             
             <div style="background: #fef3c7; border: 1px solid #f59e0b; padding: 12px 15px; border-radius: 8px; margin-top: 20px;">
               <p style="margin: 0; color: #92400e; font-size: 13px;">
-                <strong>📧 Questions?</strong> Please don't reply to this email. Instead, contact us at <a href="mailto:contact@dxtr.au" style="color: #7c3aed;">contact@dxtr.au</a>
+                <strong>📧 Please don't reply.</strong> This email comes from a no-reply address, so replies may not be seen. For questions, email us at <a href="mailto:contact@dxtr.au" style="color: #7c3aed;">contact@dxtr.au</a>
               </p>
             </div>
           </div>
@@ -146,10 +168,12 @@ export default async function handler(req, res) {
         </html>
       `,
       text: `
+PLEASE DON'T REPLY: this email comes from a no-reply address.
+
 Hi ${clientName},
 
-Your files for ${projectName} are ready for download:
-
+${isResendEmail ? `Here's a fresh download link for your files for ${projectName}:` : isRevision ? `Your revised files for ${projectName} are ready for download:` : `Your files for ${projectName} are ready for download:`}
+${message ? `\n${message}\n` : ''}
 New files ready:
 ${newFileList}
 ${previouslySentFiles?.length ? `
@@ -162,9 +186,9 @@ We'll send another email when these are ready.
 ` : ''}
 Download here: ${downloadUrl}
 
-This link will expire in 7 days.
+${expiryText}
 
-Questions? Please don't reply to this email. Instead, contact us at contact@dxtr.au
+${noReplyText}
       `.trim()
     });
 
