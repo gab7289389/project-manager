@@ -10,6 +10,34 @@ if (!supabaseUrl || !supabaseAnonKey) {
 export const supabase = createClient(supabaseUrl, supabaseAnonKey);
 
 // =============================================
+// AUTH
+// =============================================
+
+export const signIn = async (email, password) => {
+  const { data, error } = await supabase.auth.signInWithPassword({ email, password });
+  if (error) throw error;
+  return data.session;
+};
+
+export const signOut = async () => {
+  await supabase.auth.signOut();
+};
+
+export const getAccessToken = async () => {
+  const { data } = await supabase.auth.getSession();
+  return data.session?.access_token || null;
+};
+
+// fetch() for our own /api routes, with the signed-in user's token attached
+export const authFetch = async (url, options = {}) => {
+  const token = await getAccessToken();
+  return fetch(url, {
+    ...options,
+    headers: { ...(options.headers || {}), ...(token ? { Authorization: `Bearer ${token}` } : {}) }
+  });
+};
+
+// =============================================
 // DATABASE FUNCTIONS
 // =============================================
 
@@ -192,9 +220,7 @@ export const createMagicLink = async (projectId, clientId, taskIds, pendingTaskI
 };
 
 export const getMagicLink = async (token) => {
-  console.log('Calling validate_magic_link with token:', token);
   const { data, error } = await supabase.rpc('validate_magic_link', { link_token: token });
-  console.log('validate_magic_link response:', { data, error });
   if (error) {
     console.error('validate_magic_link error:', error);
     throw error;
@@ -203,15 +229,16 @@ export const getMagicLink = async (token) => {
 };
 
 export const markMagicLinkAccessed = async (token) => {
-  const { error } = await supabase
-    .from('magic_links')
-    .update({ accessed_at: new Date().toISOString() })
-    .eq('token', token);
+  // Clients aren't signed in, so this goes through a database function that
+  // can only touch the one link matching the token.
+  const { error } = await supabase.rpc('mark_magic_link_accessed', { link_token: token });
   if (error) throw error;
 };
 
 // FILE STORAGE with progress and speed tracking
 export const uploadFile = async (projectId, file, onProgress) => {
+  const accessToken = await getAccessToken();
+  if (!accessToken) throw new Error('Not signed in');
   const fileName = `${projectId}/${Date.now()}-${file.name}`;
   
   return new Promise((resolve, reject) => {
@@ -261,7 +288,8 @@ export const uploadFile = async (projectId, file, onProgress) => {
     
     const url = `${supabaseUrl}/storage/v1/object/project-files/${fileName}`;
     xhr.open('POST', url);
-    xhr.setRequestHeader('Authorization', `Bearer ${supabaseAnonKey}`);
+    xhr.setRequestHeader('Authorization', `Bearer ${accessToken}`);
+    xhr.setRequestHeader('apikey', supabaseAnonKey);
     xhr.setRequestHeader('x-upsert', 'false');
     xhr.send(file);
   });

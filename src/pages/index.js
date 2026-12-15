@@ -2,20 +2,22 @@ import React, { useState, useEffect } from 'react';
 import * as db from '../lib/supabase';
 
 // =============================================
-// PASSWORD PROTECTION - CHANGE THESE!
+// LOGIN - accounts are managed in Supabase (Authentication > Users)
 // =============================================
-const VALID_PASSWORDS = ['admin123', 'coowner123'];
-
-function LoginScreen({ onLogin }) {
+function LoginScreen() {
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
-  const handleSubmit = (e) => {
+  const [busy, setBusy] = useState(false);
+  const handleSubmit = async (e) => {
     e.preventDefault();
-    if (VALID_PASSWORDS.includes(password)) {
-      localStorage.setItem('pm_authenticated', 'true');
-      onLogin();
-    } else {
-      setError('Invalid password');
+    setBusy(true);
+    try {
+      await db.signIn(email.trim(), password);
+    } catch (err) {
+      setError('Incorrect email or password');
+    } finally {
+      setBusy(false);
     }
   };
   return (
@@ -24,12 +26,13 @@ function LoginScreen({ onLogin }) {
         <div className="text-center mb-8">
           <div className="w-16 h-16 bg-purple-100 rounded-2xl flex items-center justify-center mx-auto mb-4"><span className="text-3xl">🔐</span></div>
           <h1 className="text-2xl font-bold text-gray-800">Project Manager</h1>
-          <p className="text-gray-500 mt-2">Enter password to continue</p>
+          <p className="text-gray-500 mt-2">Sign in to continue</p>
         </div>
-        <form onSubmit={handleSubmit}>
-          <input type="password" value={password} onChange={(e) => { setPassword(e.target.value); setError(''); }} placeholder="Enter password" className="w-full px-4 py-3 border-2 border-gray-200 rounded-xl focus:border-purple-500 focus:outline-none text-lg" autoFocus />
-          {error && <p className="text-red-500 text-sm mt-2">{error}</p>}
-          <button type="submit" className="w-full mt-4 bg-purple-600 text-white py-3 rounded-xl font-semibold hover:bg-purple-700 transition">Login</button>
+        <form onSubmit={handleSubmit} className="space-y-3">
+          <input type="email" value={email} onChange={(e) => { setEmail(e.target.value); setError(''); }} placeholder="Email" autoComplete="username" className="w-full px-4 py-3 border-2 border-gray-200 rounded-xl focus:border-purple-500 focus:outline-none text-lg" autoFocus required />
+          <input type="password" value={password} onChange={(e) => { setPassword(e.target.value); setError(''); }} placeholder="Password" autoComplete="current-password" className="w-full px-4 py-3 border-2 border-gray-200 rounded-xl focus:border-purple-500 focus:outline-none text-lg" required />
+          {error && <p className="text-red-500 text-sm">{error}</p>}
+          <button type="submit" disabled={busy} className="w-full bg-purple-600 text-white py-3 rounded-xl font-semibold hover:bg-purple-700 transition disabled:opacity-50">{busy ? 'Signing in...' : 'Sign in'}</button>
         </form>
       </div>
     </div>
@@ -69,9 +72,16 @@ export default function App() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    const auth = localStorage.getItem('pm_authenticated');
-    setIsAuthenticated(auth === 'true');
-    setAuthChecked(true);
+    // Stale flag from the old password screen; it no longer grants anything
+    localStorage.removeItem('pm_authenticated');
+    db.supabase.auth.getSession().then(({ data }) => {
+      setIsAuthenticated(!!data.session);
+      setAuthChecked(true);
+    });
+    const { data: listener } = db.supabase.auth.onAuthStateChange((_event, session) => {
+      setIsAuthenticated(!!session);
+    });
+    return () => listener.subscription.unsubscribe();
   }, []);
 
   useEffect(() => { if (isAuthenticated) loadAllData(); }, [isAuthenticated]);
@@ -94,10 +104,10 @@ export default function App() {
     finally { setLoading(false); }
   };
 
-  const handleLogout = () => { localStorage.removeItem('pm_authenticated'); setIsAuthenticated(false); };
+  const handleLogout = async () => { await db.signOut(); setIsAuthenticated(false); };
 
   if (!authChecked) return <div className="h-screen flex items-center justify-center bg-gray-100"><div className="animate-spin text-4xl">⏳</div></div>;
-  if (!isAuthenticated) return <LoginScreen onLogin={() => setIsAuthenticated(true)} />;
+  if (!isAuthenticated) return <LoginScreen />;
   if (loading) return <div className="h-screen flex items-center justify-center bg-gray-100"><div className="text-center"><div className="animate-spin text-4xl mb-4">⏳</div><p className="text-gray-500">Loading...</p></div></div>;
 
   return (
@@ -178,9 +188,9 @@ function AdminPortal({ clients, setClients, services, setServices, editors, setE
       // Send notification if status changed
       if (oldStatus !== newStatus) {
         if (newStatus === 'completed') {
-          fetch('/api/notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'project_complete', data: { projectName, clientName } }) }).catch(console.error);
+          db.authFetch('/api/notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'project_complete', data: { projectName, clientName } }) }).catch(console.error);
         } else if (newStatus === 'revision') {
-          fetch('/api/notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'project_revision', data: { projectName, clientName } }) }).catch(console.error);
+          db.authFetch('/api/notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'project_revision', data: { projectName, clientName } }) }).catch(console.error);
         }
       }
     } catch (e) { console.error(e); await refreshData(); }
@@ -306,7 +316,7 @@ function AdminPortal({ clients, setClients, services, setServices, editors, setE
       // Get previously sent files
       const previouslySentFiles = project.tasks.filter(t => t.is_client_task && t.sent && !taskIds.includes(t.id)).map(t => ({ type: t.text.replace('Submit ', '').replace(' to client', ''), name: t.file_name }));
       
-      const res = await fetch('/api/send-email', { 
+      const res = await db.authFetch('/api/send-email', { 
         method: 'POST', 
         headers: { 'Content-Type': 'application/json' }, 
         body: JSON.stringify({ to: allEmails, projectName: project.name, clientName: client.name, magicLinkToken: magicLink.token, files, pendingFiles, previouslySentFiles }) 
@@ -338,7 +348,7 @@ function AdminPortal({ clients, setClients, services, setServices, editors, setE
       
       // Send completed notification if all tasks are done
       if (newStatus === 'completed') {
-        fetch('/api/notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'project_complete', data: { projectName: project.name, clientName: client.name } }) }).catch(console.error);
+        db.authFetch('/api/notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'project_complete', data: { projectName: project.name, clientName: client.name } }) }).catch(console.error);
       }
       
       return true;
@@ -346,7 +356,7 @@ function AdminPortal({ clients, setClients, services, setServices, editors, setE
       console.error('Send to client error:', e); 
       alert('❌ Failed to send: ' + e.message);
       // Send failure notification immediately - we know it failed
-      fetch('/api/notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'files_sent', data: { success: false, projectName: project.name, clientName: client.name, clientEmail: allEmails.join(', '), files: fileNames, error: e.message } }) }).catch(console.error);
+      db.authFetch('/api/notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'files_sent', data: { success: false, projectName: project.name, clientName: client.name, clientEmail: allEmails.join(', '), files: fileNames, error: e.message } }) }).catch(console.error);
       return false; 
     }
     finally { setSaving(false); }
@@ -381,7 +391,7 @@ function AdminPortal({ clients, setClients, services, setServices, editors, setE
       const files = sentTasks.map(t => ({ type: t.text.replace('Submit ', '').replace(' to client', ''), name: t.file_name }));
       const pendingFiles = project.tasks.filter(t => t.is_client_task && !t.file_url).map(t => ({ type: t.text.replace('Submit ', '').replace(' to client', '') }));
       
-      const res = await fetch('/api/send-email', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ to: allEmails, projectName: project.name, clientName: client.name, magicLinkToken: magicLink.token, files, pendingFiles, previouslySentFiles: [], isResend: true }) });
+      const res = await db.authFetch('/api/send-email', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ to: allEmails, projectName: project.name, clientName: client.name, magicLinkToken: magicLink.token, files, pendingFiles, previouslySentFiles: [], isResend: true }) });
       
       const resData = await res.json();
       
@@ -396,7 +406,7 @@ function AdminPortal({ clients, setClients, services, setServices, editors, setE
     } catch (e) { 
       console.error('Resend error:', e); 
       alert('❌ Failed to resend: ' + e.message);
-      fetch('/api/notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'files_sent', data: { success: false, projectName: project.name + ' (RESEND)', clientName: client.name, clientEmail: allEmails.join(', '), files: fileNames, error: e.message } }) }).catch(console.error);
+      db.authFetch('/api/notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'files_sent', data: { success: false, projectName: project.name + ' (RESEND)', clientName: client.name, clientEmail: allEmails.join(', '), files: fileNames, error: e.message } }) }).catch(console.error);
       return false; 
     }
     finally { setSaving(false); }

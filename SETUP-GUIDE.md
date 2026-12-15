@@ -117,6 +117,7 @@ Vercel hosts your app for free.
 | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Your Supabase anon key |
 | `RESEND_API_KEY` | Your Resend API key |
 | `NEXT_PUBLIC_APP_URL` | Leave blank for now |
+| `RESEND_WEBHOOK_SECRET` | Signing secret(s) of your Resend webhooks, comma separated |
 
 11. Click **"Deploy"**
 12. Wait 2-3 minutes
@@ -182,7 +183,7 @@ Your app is now live with:
 
 ### App shows blank page
 - Check Vercel deployment logs for errors
-- Make sure all 4 environment variables are set
+- Make sure all 5 environment variables are set
 - Try redeploying
 
 ---
