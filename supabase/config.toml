@@ -1,0 +1,5 @@
+# Supabase settings read by the Supabase GitHub integration.
+# The staging Supabase project is linked to the `staging` git branch: when
+# something is merged into staging, new files in supabase/migrations are
+# applied to the staging database automatically. Live is NOT linked.
+project_id = "project-manager"
