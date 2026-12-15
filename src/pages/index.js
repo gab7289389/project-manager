@@ -761,6 +761,20 @@ function Team({ currentUserId, setSidebarOpen }) {
                   <select value={m.role} disabled={busy || m.user_id === currentUserId} onChange={e => run(() => db.setMemberRole(m.user_id, e.target.value))} className="border rounded-lg px-2 py-1 text-sm">
                     {db.ROLES.map(r => <option key={r.id} value={r.id}>{r.label}</option>)}
                   </select>
+                  {m.role === 'admin' && (
+                    <div className="w-full sm:w-auto flex flex-wrap items-center gap-2 text-sm text-gray-600 order-last sm:order-none">
+                      <span>Also works as:</span>
+                      {db.ROLES.filter(r => r.id !== 'admin').map(r => {
+                        const on = (m.also_works_as || []).includes(r.id);
+                        return (
+                          <label key={r.id} className="inline-flex items-center gap-1">
+                            <input type="checkbox" checked={on} disabled={busy} onChange={() => run(() => db.setMemberAlsoWorksAs(m.user_id, on ? m.also_works_as.filter(x => x !== r.id) : [...(m.also_works_as || []), r.id]))} />
+                            {r.label}
+                          </label>
+                        );
+                      })}
+                    </div>
+                  )}
                   <span className={`text-xs px-2 py-1 rounded-full ${m.active ? 'bg-green-100 text-green-700' : 'bg-gray-200 text-gray-600'}`}>{m.active ? 'Active' : 'Switched off'}</span>
                   {m.user_id !== currentUserId && (
                     <button disabled={busy} onClick={() => toggleActive(m)} className={`text-sm px-3 py-1 rounded-lg disabled:opacity-50 ${m.active ? 'bg-red-50 text-red-600 hover:bg-red-100' : 'bg-green-50 text-green-700 hover:bg-green-100'}`}>{m.active ? 'Switch off' : 'Switch on'}</button>

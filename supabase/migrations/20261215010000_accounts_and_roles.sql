@@ -3,6 +3,8 @@
 --
 -- Every login belongs to one person with one role:
 --   admin, shooter, video_editor, photo_editor, floor_plan_editor
+-- Admins can also be given work roles (e.g. Max is an admin who also
+-- shoots and edits), so they can be assigned jobs like anyone else.
 -- An admin can switch anyone off in one click (they are signed out and
 -- can't sign back in) and switch them on again later.
 --
@@ -19,7 +21,9 @@ ALTER TABLE team_members
   ADD COLUMN IF NOT EXISTS full_name TEXT,
   ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'admin',
   ADD COLUMN IF NOT EXISTS active BOOLEAN NOT NULL DEFAULT TRUE,
-  ADD COLUMN IF NOT EXISTS deactivated_at TIMESTAMP WITH TIME ZONE;
+  ADD COLUMN IF NOT EXISTS deactivated_at TIMESTAMP WITH TIME ZONE,
+  -- Extra jobs an admin can be assigned to (shooter, photo_editor, ...)
+  ADD COLUMN IF NOT EXISTS also_works_as TEXT[] NOT NULL DEFAULT '{}';
 
 -- Anyone already on the team (the owners) stays an admin; new rows must name a role
 ALTER TABLE team_members ALTER COLUMN role DROP DEFAULT;
@@ -27,6 +31,20 @@ ALTER TABLE team_members ALTER COLUMN role DROP DEFAULT;
 ALTER TABLE team_members DROP CONSTRAINT IF EXISTS team_members_role_check;
 ALTER TABLE team_members ADD CONSTRAINT team_members_role_check
   CHECK (role IN ('admin', 'shooter', 'video_editor', 'photo_editor', 'floor_plan_editor'));
+
+ALTER TABLE team_members DROP CONSTRAINT IF EXISTS team_members_also_works_as_check;
+ALTER TABLE team_members ADD CONSTRAINT team_members_also_works_as_check
+  CHECK (also_works_as <@ ARRAY['shooter', 'video_editor', 'photo_editor', 'floor_plan_editor']::TEXT[]);
+
+-- Everyone who can be assigned a given job: people with that role,
+-- plus admins who also work in it. Use this for assignment lists.
+CREATE OR REPLACE VIEW team_workers
+WITH (security_invoker = true) AS
+SELECT user_id, email, full_name, role AS work_role
+FROM team_members WHERE active AND role <> 'admin'
+UNION ALL
+SELECT user_id, email, full_name, unnest(also_works_as) AS work_role
+FROM team_members WHERE active AND role = 'admin';
 
 UPDATE team_members tm SET email = u.email
 FROM auth.users u
@@ -216,6 +234,20 @@ BEGIN
   END IF;
 END;
 $$;
+
+CREATE OR REPLACE FUNCTION admin_set_member_also_works_as(member_id UUID, work_roles TEXT[])
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  IF NOT is_admin() THEN RAISE EXCEPTION 'Only admins can change roles'; END IF;
+  UPDATE team_members SET also_works_as = COALESCE(work_roles, '{}') WHERE user_id = member_id;
+END;
+$$;
+REVOKE ALL ON FUNCTION admin_set_member_also_works_as(UUID, TEXT[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION admin_set_member_also_works_as(UUID, TEXT[]) TO authenticated;
 
 REVOKE ALL ON FUNCTION admin_invite_member(TEXT, TEXT, TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION admin_set_member_role(UUID, TEXT) FROM PUBLIC;

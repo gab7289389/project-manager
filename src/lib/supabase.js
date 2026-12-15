@@ -79,6 +79,12 @@ export const setMemberRole = async (userId, role) => {
   if (error) throw error;
 };
 
+// Extra jobs an admin can be assigned to, e.g. ['shooter', 'video_editor']
+export const setMemberAlsoWorksAs = async (userId, workRoles) => {
+  const { error } = await supabase.rpc('admin_set_member_also_works_as', { member_id: userId, work_roles: workRoles });
+  if (error) throw error;
+};
+
 export const setMemberActive = async (userId, active) => {
   const { error } = await supabase.rpc('admin_set_member_active', { member_id: userId, make_active: active });
   if (error) throw error;
