@@ -47,6 +47,8 @@ CREATE TABLE projects (
   services TEXT[] NOT NULL DEFAULT '{}',
   service_types TEXT[] NOT NULL DEFAULT '{}',
   status TEXT DEFAULT 'progress' CHECK (status IN ('progress', 'revision', 'completed')),
+  completed_at TIMESTAMP WITH TIME ZONE,
+  manually_completed BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
   updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );
@@ -83,7 +85,7 @@ CREATE TABLE magic_links (
   client_id UUID REFERENCES clients(id) ON DELETE CASCADE,
   task_ids UUID[] NOT NULL,
   token TEXT NOT NULL UNIQUE DEFAULT encode(gen_random_bytes(32), 'hex'),
-  expires_at TIMESTAMP WITH TIME ZONE DEFAULT (NOW() + INTERVAL '7 days'),
+  expires_at TIMESTAMP WITH TIME ZONE DEFAULT (NOW() + INTERVAL '3 months'),
   accessed_at TIMESTAMP WITH TIME ZONE,
   created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );

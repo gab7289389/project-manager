@@ -209,7 +209,7 @@ export default function DownloadPage() {
         </div>
 
         <p className="text-center text-gray-400 text-sm mt-6">
-          This link expires in 7 days • Questions? Contact <a href="mailto:contact@dxtr.au" className="text-purple-600">contact@dxtr.au</a>
+          {data?.expires_at ? `This link works until ${new Date(data.expires_at).toLocaleDateString('en-AU', { day: 'numeric', month: 'long', year: 'numeric' })} • ` : ''}Questions? Contact <a href="mailto:contact@dxtr.au" className="text-purple-600">contact@dxtr.au</a>
         </p>
       </div>
     </div>

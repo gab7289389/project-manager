@@ -252,6 +252,22 @@ export const updateTask = async (id, updates) => {
   return data;
 };
 
+// Add tasks to a project after it was created
+export const createTasks = async (projectId, tasks) => {
+  if (!tasks.length) return [];
+  const { data, error } = await supabase
+    .from('tasks')
+    .insert(tasks.map(t => ({ ...t, project_id: projectId })))
+    .select();
+  if (error) throw error;
+  return data || [];
+};
+
+export const deleteTask = async (id) => {
+  const { error } = await supabase.from('tasks').delete().eq('id', id);
+  if (error) throw error;
+};
+
 // REVISIONS
 export const createRevision = async (revision, tasks) => {
   const { data: revisionData, error: revisionError } = await supabase
