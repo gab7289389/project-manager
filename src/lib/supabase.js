@@ -212,7 +212,13 @@ export const markMagicLinkAccessed = async (token) => {
 
 // FILE STORAGE with progress and speed tracking
 export const uploadFile = async (projectId, file, onProgress) => {
-  const fileName = `${projectId}/${Date.now()}-${file.name}`;
+  // Storage only accepts plain characters in file paths. macOS screenshot
+  // names contain a hidden special space, so swap anything unusual for "-".
+  const safeName = file.name
+    .normalize('NFKD')
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/-+/g, '-');
+  const fileName = `${projectId}/${Date.now()}-${safeName}`;
   
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
