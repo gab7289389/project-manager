@@ -86,8 +86,6 @@ const deliveryEmails = (client) => {
   return [client.email, ...(client.additional_emails || [])].filter(Boolean);
 };
 const bookingEmails = (client) => (client?.booking_emails?.length ? client.booking_emails : [client?.email].filter(Boolean));
-// Everyone who should get a project's files (primary and second client)
-const projectRecipients = (clients) => [...new Set(clients.filter(Boolean).flatMap(deliveryEmails))];
 
 // Date box that always shows and accepts DD/MM/YYYY (browsers otherwise use the
 // computer's region, which can be American). Saves as YYYY-MM-DD.
@@ -269,7 +267,9 @@ function AccessMessage({ icon, title, text, onLogout }) {
 function AdminPortal({ currentUserId, packages, setPackages, workers, clients, setClients, services, setServices, projects, setProjects, sidebarOpen, setSidebarOpen, refreshData }) {
   const [tab, setTab] = useState('projects');
   const [clientFilter, setClientFilter] = useState('all');
-  const [expanded, setExpanded] = useState(null);
+  const [openId, setOpenId] = useState(null);
+  const [view, setView] = useState('open');
+  const [search, setSearch] = useState('');
   const [modal, setModal] = useState(null);
   const [saving, setSaving] = useState(false);
 
@@ -278,11 +278,17 @@ function AdminPortal({ currentUserId, packages, setPackages, workers, clients, s
 
   const getClient = id => clients.find(c => c.id === id);
   const workerName = (userId) => { const w = workers.find(x => x.user_id === userId); return w?.full_name || w?.email || 'Someone (switched off?)'; };
-  const filtered = projects.filter(p => {
+  const matchesClient = p => {
     if (clientFilter === 'all') return true;
     if (clientFilter === 'orphaned') return !p.client_id || !clients.find(c => c.id === p.client_id);
     return p.client_id === clientFilter;
-  }).sort((a, b) => {
+  };
+  const q = search.trim().toLowerCase();
+  const matchesSearch = p => !q || (p.name || '').toLowerCase().includes(q) || (getClient(p.client_id)?.name || '').toLowerCase().includes(q);
+  const base = projects.filter(p => matchesClient(p) && matchesSearch(p));
+  const viewCounts = Object.fromEntries(PROJECT_VIEWS.map(v => [v.id, base.filter(v.test).length]));
+  const openProject = openId ? projects.find(p => p.id === openId) : null;
+  const filtered = base.filter(PROJECT_VIEWS.find(v => v.id === view).test).sort((a, b) => {
     if (a.status === 'completed' && b.status !== 'completed') return 1;
     if (b.status === 'completed' && a.status !== 'completed') return -1;
     if (a.status === 'completed') {
@@ -421,7 +427,7 @@ function AdminPortal({ currentUserId, packages, setPackages, workers, clients, s
     const fileNames = project.tasks.filter(t => taskIds.includes(t.id)).map(t => t.text.replace('Submit ', '').replace(' to client', ''));
     
     // Delivery emails of the primary client and the second client, if any
-    const allEmails = projectRecipients([client, getClient(project.second_client_id)]);
+    const allEmails = deliveryEmails(client);
     
     try {
       setSaving(true);
@@ -500,7 +506,7 @@ function AdminPortal({ currentUserId, packages, setPackages, workers, clients, s
     const sentTasks = project.tasks.filter(t => t.is_client_task && t.sent && t.file_url);
     const fileNames = sentTasks.map(t => t.text.replace('Submit ', '').replace(' to client', ''));
     
-    const allEmails = projectRecipients([client, getClient(project.second_client_id)]);
+    const allEmails = deliveryEmails(client);
     
     try {
       setSaving(true);
@@ -656,7 +662,7 @@ function AdminPortal({ currentUserId, packages, setPackages, workers, clients, s
   // Optimistic project delete
   const deleteProject = async (projectId) => {
     setProjects(prev => prev.filter(p => p.id !== projectId));
-    setExpanded(null);
+    setOpenId(null);
     try { await db.deleteProject(projectId); } catch (e) { console.error(e); await refreshData(); }
   };
 
@@ -712,7 +718,7 @@ function AdminPortal({ currentUserId, packages, setPackages, workers, clients, s
   };
 
   // Optimistic project create with double-tap prevention
-  const createProject = async (projectData, tasks, assignments = []) => {
+  const createProject = async (projectData, tasks, assignments = [], briefFiles = []) => {
     if (creatingProject) return; // Prevent double-tap
     setCreatingProject(true);
     
@@ -729,6 +735,13 @@ function AdminPortal({ currentUserId, packages, setPackages, workers, clients, s
     try {
       const created = await db.createProject(projectData, tasks);
       if (assignments.length) await db.setProjectAssignments(created.id, assignments);
+      // Brief files picked in the form upload once the project exists
+      const attached = [];
+      for (const { file, section } of briefFiles) {
+        try { const { fileName, fileUrl } = await db.uploadFile(`${created.id}/brief`, file); attached.push({ name: fileName, url: fileUrl, size: file.size, section }); }
+        catch (e) { alert(`Could not upload ${file.name}: ${e.message}`); }
+      }
+      if (attached.length) await db.updateProject(created.id, { brief_attachments: attached });
       await refreshData();
     } catch (e) { console.error(e); alert('Error'); await refreshData(); }
     finally { setCreatingProject(false); }
@@ -751,130 +764,41 @@ function AdminPortal({ currentUserId, packages, setPackages, workers, clients, s
       </aside>
 
       <main className="flex-1 flex flex-col overflow-hidden">
-        {tab === 'projects' && (
+        {tab === 'projects' && !openProject && (
           <>
-            <header className="bg-white border-b px-3 sm:px-6 py-3 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 sm:gap-4 flex-1">
-                <button onClick={() => setSidebarOpen(true)} className="lg:hidden text-xl">☰</button>
-                <h1 className="text-lg font-bold hidden sm:block">Projects</h1>
-                <select value={clientFilter} onChange={e => setClientFilter(e.target.value)} className="border rounded-lg px-2 py-1.5 text-sm"><option value="all">All Clients</option><option value="orphaned">⚠️ No Client</option>{clients.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select>
+            <header className="bg-white border-b px-3 sm:px-6 py-3 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2"><button onClick={() => setSidebarOpen(true)} className="lg:hidden text-xl">☰</button><h1 className="text-lg font-bold">Projects</h1></div>
+                <button onClick={() => setModal({ type: 'addProject' })} className="bg-purple-600 hover:bg-purple-700 text-white px-4 py-2 rounded-lg text-sm font-medium">+ New project</button>
               </div>
-              <button onClick={() => setModal({ type: 'addProject' })} className="bg-purple-600 text-white px-3 py-2 rounded-lg text-xs sm:text-sm font-medium">+ New</button>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex bg-gray-100 rounded-lg p-0.5 text-sm overflow-x-auto">
+                  {PROJECT_VIEWS.map(v => <button key={v.id} onClick={() => setView(v.id)} className={`px-3 py-1.5 rounded-md whitespace-nowrap ${view === v.id ? 'bg-white shadow-sm font-medium text-gray-900' : 'text-gray-500 hover:text-gray-800'}`}>{v.label} <span className="text-xs text-gray-400">{viewCounts[v.id]}</span></button>)}
+                </div>
+                <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search property or client" className="flex-1 min-w-[160px] border rounded-lg px-3 py-1.5 text-sm" />
+                <select value={clientFilter} onChange={e => setClientFilter(e.target.value)} className="border rounded-lg px-2 py-1.5 text-sm max-w-[180px]"><option value="all">All clients</option><option value="orphaned">⚠️ No client</option>{clients.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select>
+              </div>
             </header>
-            <div className="flex-1 overflow-auto p-2 sm:p-4 space-y-3">
-              {filtered.map(project => {
-                const client = getClient(project.client_id) || project.client;
-                const isOrphaned = !client && project.client_id;
-                const isExp = expanded === project.id;
-                const editorTasks = project.tasks?.filter(t => t.is_editor_task) || [];
-                const clientTasks = project.tasks?.filter(t => t.is_client_task) || [];
-                const readyToSend = clientTasks.filter(t => t.file_url && t.file_url !== 'uploading' && !t.sent);
-                const completedCount = project.tasks?.filter(t => t.completed).length || 0;
-                const totalCount = project.tasks?.length || 0;
-                const serviceTypes = project.service_types?.length ? project.service_types : getServiceTypesFromTasks(project.tasks);
-                return (
-                  <div key={project.id} className="bg-white rounded-xl shadow-sm border overflow-hidden">
-                    <div className="px-3 sm:px-4 py-3 flex items-center gap-2 sm:gap-4 cursor-pointer hover:bg-gray-50" onClick={() => setExpanded(isExp ? null : project.id)}>
-                      <div className={`w-2.5 h-2.5 rounded-full flex-shrink-0 ${project.status === 'completed' ? 'bg-green-500' : project.status === 'revision' ? 'bg-red-500' : 'bg-yellow-400'}`} />
-                      <div className="flex-1 min-w-0">
-                        <span className="font-semibold text-sm sm:text-base">{project.name}</span>
-                        <span className={`text-xs ml-2 hidden sm:inline ${isOrphaned ? 'text-red-500' : 'text-gray-500'}`}>• {client?.name || (isOrphaned ? '⚠️ No Client' : 'No Client')}</span>
-                        <p className="text-xs text-gray-400 truncate">{project.services?.join(', ')}</p>
-                      </div>
-                      <div className="flex items-center gap-1 sm:gap-2 flex-shrink-0">
-                        <span className="text-xs text-gray-500">{completedCount}/{totalCount}</span>
-                        <span className={`text-xs px-2 py-0.5 rounded-full ${project.status === 'completed' ? 'bg-green-100 text-green-700' : project.status === 'revision' ? 'bg-red-100 text-red-700' : 'bg-yellow-100 text-yellow-700'}`}>{project.status === 'completed' ? (project.manually_completed ? 'Completed (manual)' : 'Completed') : project.status === 'revision' ? 'Revision' : 'Active'}</span>
-                        {project.status !== 'completed' && project.editor_due_at && editorTasks.some(t => !t.completed) && <span title={`Editor due ${formatPerthDateTime(project.editor_due_at)}`} className={`text-xs px-2 py-0.5 rounded-full hidden sm:inline ${new Date(project.editor_due_at) < new Date() ? 'bg-orange-500 text-white' : 'bg-blue-100 text-blue-700'}`}>{formatEditorDue(project.editor_due_at)}</span>}
-                        {project.status !== 'completed' && <span title="Client due date" className={`text-xs px-2 py-0.5 rounded-full ${isOverdue(project.due_date, project.status) ? 'bg-red-500 text-white' : 'bg-gray-100'}`}>{formatDueDate(project.due_date)}</span>}
-                        <span className={`${isExp ? 'rotate-180' : ''} transition-transform`}>▼</span>
-                      </div>
-                    </div>
-                    {isExp && (
-                      <div className="border-t">
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-3 sm:p-4 bg-gray-50 text-sm">
-                          <div><div className="flex justify-between mb-2"><span className="font-medium text-gray-600">Details</span><button onClick={() => setModal({ type: 'editProject', project })} className="text-purple-600 text-xs">Edit</button></div><p className={isOrphaned ? 'text-red-500' : 'text-gray-500'}>Client: {client?.name || (isOrphaned ? '⚠️ Deleted - Please reassign' : 'None')}{client && <span className="text-gray-400"> ({client.price_tier === 'old' ? 'old' : 'new'} prices)</span>}</p>{project.second_client_id && <p className="text-gray-500">Second client: {getClient(project.second_client_id)?.name || '⚠️ Deleted'}</p>}<p className="text-gray-500">Shoot: {formatAuDate(project.shoot_date) || '-'}</p><p className="text-gray-500">Client due: {formatAuDate(project.due_date)}</p><p className="text-gray-500">Editor due: {project.editor_due_at ? formatPerthDateTime(project.editor_due_at) : <span className="text-gray-400 italic">not set</span>}</p>{project.packages?.length > 0 && <p className="text-gray-500">Packages: {project.packages.join(', ')}</p>}<div className="flex justify-between mt-3 mb-1"><span className="font-medium text-gray-600">People</span><button onClick={() => setModal({ type: 'people', project })} className="text-purple-600 text-xs">Edit</button></div>{(project.assignments || []).length ? db.WORK_ROLES.map(r => { const names = (project.assignments || []).filter(a => a.work_role === r.id).map(a => workerName(a.user_id)); return names.length ? <p key={r.id} className="text-gray-500 text-xs">{r.label}: {names.join(', ')}</p> : null; }) : <p className="text-gray-400 text-xs italic">Nobody assigned</p>}</div>
-                          <div><div className="flex justify-between mb-2"><span className="font-medium text-gray-600">Revisions</span><button onClick={() => setModal({ type: 'addRevision', project, serviceTypes })} className="text-purple-600 text-xs">+ Add</button></div>{project.revisions?.map(r => <div key={r.id} className="flex items-center gap-1 mb-1"><p className="text-xs flex-1"><span className="text-purple-600">{r.type}:</span> {r.note}</p><button onClick={() => setModal({ type: 'editRevision', project, revision: r, serviceTypes })} className="text-xs hover:bg-gray-200 p-1 rounded">✏️</button></div>)}{!project.revisions?.length && <p className="text-gray-400 text-xs italic">None</p>}</div>
-                          <div><div className="flex justify-between mb-2"><span className="font-medium text-gray-600">Client{client ? `: ${client.name}` : ''}</span>{client && <button onClick={() => setModal({ type: 'client', client })} className="text-purple-600 text-xs">Edit client</button>}</div>{client ? <div className="text-xs text-gray-500 space-y-1">{client.phone && <p>📞 {client.phone}</p>}<p>Files go to: {projectRecipients([client, getClient(project.second_client_id)]).join(', ')}</p>{client.notes ? <p className="whitespace-pre-wrap">{client.notes}</p> : <p className="italic text-gray-400">No notes</p>}{client.assets?.length > 0 && <div className="pt-1">{client.assets.map(a => <a key={a.id} href={a.url} target="_blank" rel="noopener noreferrer" className="block truncate text-purple-700 hover:underline">{clientFileKindLabel(a.asset_type).split(' ')[0]} {a.name}</a>)}</div>}</div> : <p className="text-xs text-gray-400 italic">No client</p>}</div>
-                        </div>
-                        <ProjectBrief project={project} client={client} onEdit={() => setModal({ type: 'brief', project })} />
-                        <div className="p-3 sm:p-4 border-t bg-blue-50"><div className="flex justify-between items-center mb-3"><h4 className="font-medium text-sm">🎬 Editor Tasks</h4><button onClick={() => setModal({ type: 'addTask', project })} className="text-purple-600 text-xs font-medium">+ Add task</button></div><div className="space-y-2">{editorTasks.map(t => <div key={t.id} className="flex items-center gap-2 p-2 bg-white rounded-lg border"><label className="flex items-center gap-3 flex-1 cursor-pointer"><input type="checkbox" checked={t.completed} onChange={() => toggleTask(project.id, t.id, t.completed)} className="w-4 h-4" /><span className={t.completed ? 'line-through text-gray-400' : ''}>{t.text}</span></label><button title="Delete task" onClick={() => setModal({ type: 'deleteTask', project, task: t })} className="text-gray-400 hover:text-red-500 text-sm px-1">🗑️</button></div>)}{!editorTasks.length && <p className="text-gray-400 text-xs italic">No editor tasks</p>}</div></div>
-                        <div className="p-3 sm:p-4 border-t bg-purple-50">
-                          <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-2 mb-3">
-                            <h4 className="font-medium text-sm">📧 Submit to Client</h4>
-                            <div className="flex gap-2">
-                              {clientTasks.some(t => t.sent) && <button onClick={() => setModal({ type: 'resend', project, client })} className="bg-blue-600 text-white px-3 py-1.5 rounded-lg text-xs">🔄 Resend All</button>}
-                              {readyToSend.length > 0 && <button onClick={() => setModal({ type: 'sendToClient', project, tasks: readyToSend, client })} className="bg-green-600 text-white px-3 py-1.5 rounded-lg text-xs">📤 Send {readyToSend.length} File{readyToSend.length > 1 ? 's' : ''}</button>}
-                            </div>
-                          </div>
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">{clientTasks.map(t => {
-                            const label = t.text.replace('Submit ', '').replace(' to client', '');
-                            const uploadKey = `${project.id}-${t.id}`;
-                            const progress = uploadProgress[uploadKey];
-                            return (<div key={t.id} className={`p-3 rounded-lg border-2 ${t.sent ? 'bg-green-50 border-green-300' : t.file_url ? 'bg-yellow-50 border-yellow-300' : 'bg-white border-gray-200'}`}>
-                              <div className="flex justify-between items-center gap-2 mb-2"><span className="font-medium text-sm flex-1">{label}</span>{t.sent && <span className="text-green-600 text-xs">✓ Sent</span>}{t.file_url && t.file_url !== 'uploading' && !t.sent && <span className="text-yellow-600 text-xs">Ready</span>}{t.file_url === 'uploading' && <span className="text-blue-600 text-xs">Uploading...</span>}{t.file_url !== 'uploading' && <button title="Delete task" onClick={() => setModal({ type: 'deleteTask', project, task: t })} className="text-gray-400 hover:text-red-500 text-sm">🗑️</button>}</div>
-                              {t.sent ? (
-                                <div>
-                                  <p className="text-sm text-green-600 mb-2">📎 {t.file_name}</p>
-                                  <a href={t.file_url} target="_blank" rel="noopener noreferrer" download className="text-xs text-purple-600 hover:underline">📥 Download</a>
-                                </div>
-                              ) : t.file_url ? (
-                                <div>
-                                  <p className="text-sm text-yellow-700 mb-1">📎 {t.file_name}</p>
-                                  {t.file_url !== 'uploading' && (
-                                    <div className="flex gap-2">
-                                      <a href={t.file_url} target="_blank" rel="noopener noreferrer" download className="text-xs text-purple-600 hover:underline">📥 Download</a>
-                                      <button onClick={() => removeFile(project.id, t.id, t.file_url)} className="text-xs text-red-500">Remove</button>
-                                    </div>
-                                  )}
-                                  {progress && (
-                                    <div className="mt-2">
-                                      <div className="h-2 bg-gray-200 rounded-full overflow-hidden">
-                                        <div className="h-full bg-purple-600 transition-all" style={{ width: `${progress.progress}%` }} />
-                                      </div>
-                                      <div className="flex justify-between text-xs text-gray-500 mt-1">
-                                        <span>{progress.progress}% {progress.totalFiles > 1 ? `(${progress.currentFile}/${progress.totalFiles})` : ''}</span>
-                                        <span>{progress.speed > 0 ? `${(progress.speed / 1024 / 1024).toFixed(1)} MB/s` : ''}</span>
-                                      </div>
-                                    </div>
-                                  )}
-                                </div>
-                              ) : (
-                                <div 
-                                  className="border-2 border-dashed border-gray-300 rounded-lg p-3 text-center cursor-pointer hover:bg-gray-50 hover:border-purple-400 transition-colors"
-                                  onDragOver={e => { e.preventDefault(); e.currentTarget.classList.add('border-purple-500', 'bg-purple-50'); }}
-                                  onDragLeave={e => { e.preventDefault(); e.currentTarget.classList.remove('border-purple-500', 'bg-purple-50'); }}
-                                  onDrop={e => { 
-                                    e.preventDefault(); 
-                                    e.currentTarget.classList.remove('border-purple-500', 'bg-purple-50');
-                                    if (e.dataTransfer.files?.length) handleFileUpload(project.id, t.id, e.dataTransfer.files);
-                                  }}
-                                  onClick={() => document.getElementById(`file-${t.id}`).click()}
-                                >
-                                  <p className="text-gray-400 text-sm">📁 Drop files or click to upload</p>
-                                  <p className="text-gray-300 text-xs">Multiple files allowed</p>
-                                  <input id={`file-${t.id}`} type="file" multiple className="hidden" onChange={e => e.target.files?.length && handleFileUpload(project.id, t.id, e.target.files)} />
-                                </div>
-                              )}
-                            </div>);
-                          })}</div>
-                          {!clientTasks.length && <p className="text-gray-400 text-xs italic">No client tasks. Use "+ Add task" above to add one.</p>}
-                        </div>
-                        <div className="p-3 border-t bg-gray-50 flex flex-wrap justify-between items-center gap-2">
-                          {project.manually_completed
-                            ? <button onClick={() => setManuallyCompleted(project, false)} className="text-xs text-gray-600 border rounded-lg px-3 py-1.5 bg-white">↩️ Undo "mark completed"</button>
-                            : project.status !== 'completed'
-                              ? <button onClick={() => { if (confirm(`Mark "${project.name}" as completed? Any unticked tasks stay as they are.`)) setManuallyCompleted(project, true); }} className="text-xs text-green-700 border border-green-300 rounded-lg px-3 py-1.5 bg-white">✅ Mark completed</button>
-                              : <span />}
-                          <button onClick={() => setModal({ type: 'deleteProject', project })} className="text-xs text-red-500">🗑️ Delete Project</button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-              {filtered.length === 0 && <div className="text-center py-12 text-gray-400"><p className="text-4xl mb-2">📁</p><p>No projects yet</p><button onClick={() => setModal({ type: 'addProject' })} className="text-purple-600 mt-2">Create your first project</button></div>}
+            <div className="flex-1 overflow-auto p-2 sm:p-4 space-y-2">
+              {filtered.map(project => <ProjectRow key={project.id} project={project} client={getClient(project.client_id) || project.client} workerName={workerName} onOpen={() => setOpenId(project.id)} />)}
+              {filtered.length === 0 && <div className="text-center py-12 text-gray-400"><p className="text-4xl mb-2">📁</p><p>{projects.length ? 'No projects match' : 'No projects yet'}</p>{!projects.length && <button onClick={() => setModal({ type: 'addProject' })} className="text-purple-600 mt-2">Create your first project</button>}</div>}
             </div>
           </>
+        )}
+        {tab === 'projects' && openProject && (
+          <ProjectView
+            project={openProject}
+            client={getClient(openProject.client_id) || openProject.client}
+            workerName={workerName}
+            uploadProgress={uploadProgress}
+            onBack={() => setOpenId(null)}
+            onMenu={() => setSidebarOpen(true)}
+            onModal={setModal}
+            onToggleTask={(t) => toggleTask(openProject.id, t.id, t.completed)}
+            onUpload={(t, files) => handleFileUpload(openProject.id, t.id, files)}
+            onRemoveFile={(t) => removeFile(openProject.id, t.id, t.file_url)}
+            onManualComplete={(v) => setManuallyCompleted(openProject, v)}
+          />
         )}
         {tab === 'chat' && <div className="flex-1 flex items-center justify-center text-gray-400"><div className="text-center"><p className="text-4xl mb-2">💬</p><p>Chat coming soon</p></div></div>}
         {tab === 'team' && <Team currentUserId={currentUserId} setSidebarOpen={setSidebarOpen} />}
@@ -882,16 +806,16 @@ function AdminPortal({ currentUserId, packages, setPackages, workers, clients, s
         {tab === 'database' && <Database packages={packages} setPackages={setPackages} clients={clients} setClients={setClients} services={services} setServices={setServices} setSidebarOpen={setSidebarOpen} refreshData={refreshData} />}
       </main>
 
-      {modal?.type === 'addProject' && <AddProjectModal clients={clients} services={services} packages={packages} workers={workers} onClose={() => setModal(null)} onCreate={async (p, t, a) => { await createProject(p, t, a); setModal(null); }} />}
-      {modal?.type === 'editProject' && <EditProjectModal project={modal.project} clients={clients} services={services} packages={packages} onClose={() => setModal(null)} onSave={async (u) => { await updateProject(modal.project.id, u); setModal(null); }} />}
-      {modal?.type === 'people' && <PeopleModal project={modal.project} workers={workers} onClose={() => setModal(null)} onSave={async (list) => { await saveAssignments(modal.project.id, list); setModal(null); }} />}
+      {modal?.type === 'addProject' && <ProjectFormModal clients={clients} services={services} packages={packages} workers={workers} onClose={() => setModal(null)} onSubmit={async (p, people, tasks, files) => { await createProject(p, tasks, people, files); setModal(null); }} />}
+      {modal?.type === 'editProject' && (() => { const live = projects.find(p => p.id === modal.project.id) || modal.project; return <ProjectFormModal project={live} clients={clients} services={services} packages={packages} workers={workers} onClose={() => setModal(null)} onSubmit={async (u, people) => { await updateProject(live.id, u); const before = JSON.stringify((live.assignments || []).map(a => a.work_role + a.user_id).sort()); if (JSON.stringify(people.map(a => a.work_role + a.user_id).sort()) !== before) await saveAssignments(live.id, people); setModal(null); }} />; })()}
+      {modal?.type === 'people' && <PeopleModal project={projects.find(p => p.id === modal.project.id) || modal.project} workers={workers} onClose={() => setModal(null)} onSave={async (list) => { await saveAssignments(modal.project.id, list); setModal(null); }} />}
       {modal?.type === 'brief' && (() => { const live = projects.find(p => p.id === modal.project.id) || modal.project; return <BriefModal project={live} onClose={() => setModal(null)} onSave={async (u) => { await updateProject(live.id, u); setModal(null); }} onAddFiles={(files, section) => addBriefFiles(live, files, section)} onRemoveFile={f => removeBriefFile(live, f)} />; })()}
       {modal?.type === 'addRevision' && <AddRevisionModal serviceTypes={modal.serviceTypes} onClose={() => setModal(null)} onSave={async (d) => { await addRevision(modal.project.id, d); setModal(null); }} />}
       {modal?.type === 'editRevision' && <EditRevisionModal revision={modal.revision} serviceTypes={modal.serviceTypes} onClose={() => setModal(null)} onSave={async (d) => { await updateRevision(modal.revision.id, d); setModal(null); }} onDelete={async () => { await deleteRevision(modal.revision.id); setModal(null); }} />}
       {modal?.type === 'client' && <ClientModal client={clients.find(c => c.id === modal.client.id) || modal.client} setClients={setClients} onClose={() => setModal(null)} onSave={async (u) => { await saveClient(modal.client.id, u); setModal(null); }} />}
       {modal?.type === 'deleteProject' && <DeleteProjectModal project={modal.project} onClose={() => setModal(null)} onDelete={async () => { await deleteProject(modal.project.id); setModal(null); }} />}
-      {modal?.type === 'sendToClient' && <SendToClientModal project={modal.project} tasks={modal.tasks} client={modal.client} recipients={projectRecipients([modal.client, getClient(modal.project.second_client_id)])} onClose={() => setModal(null)} onSend={async (ids, message) => sendToClient(modal.project, ids, modal.client, message)} />}
-      {modal?.type === 'resend' && <SendToClientModal resend project={modal.project} tasks={modal.project.tasks.filter(t => t.is_client_task && t.sent && t.file_url)} client={modal.client} recipients={projectRecipients([modal.client, getClient(modal.project.second_client_id)])} onClose={() => setModal(null)} onSend={async (_ids, message) => resendToClient(modal.project, modal.client, message)} />}
+      {modal?.type === 'sendToClient' && <SendToClientModal project={modal.project} tasks={modal.tasks} client={modal.client} recipients={deliveryEmails(modal.client)} onClose={() => setModal(null)} onSend={async (ids, message) => sendToClient(modal.project, ids, modal.client, message)} />}
+      {modal?.type === 'resend' && <SendToClientModal resend project={modal.project} tasks={modal.project.tasks.filter(t => t.is_client_task && t.sent && t.file_url)} client={modal.client} recipients={deliveryEmails(modal.client)} onClose={() => setModal(null)} onSend={async (_ids, message) => resendToClient(modal.project, modal.client, message)} />}
       {modal?.type === 'addTask' && <AddTaskModal project={modal.project} services={services} onClose={() => setModal(null)} onSave={async (tasks, newServices) => { await addTasks(modal.project.id, tasks, newServices); setModal(null); }} />}
       {modal?.type === 'deleteTask' && <DeleteTaskModal task={modal.task} onClose={() => setModal(null)} onDelete={async () => { await deleteTask(modal.project.id, modal.task); setModal(null); }} />}
     </div>
@@ -1404,11 +1328,11 @@ function EditorDueInput({ value, onChange }) {
 }
 
 // One drop-down per job: who's shooting, who's editing. value = [{ user_id, work_role }]
-function PeoplePicker({ workers, value, onChange }) {
+function PeoplePicker({ workers, value, onChange, roles = db.WORK_ROLES }) {
   const pick = (role, userId) => onChange([...value.filter(a => a.work_role !== role), ...(userId ? [{ user_id: userId, work_role: role }] : [])]);
   return (
     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-      {db.WORK_ROLES.map(r => {
+      {roles.map(r => {
         const options = workers.filter(w => w.work_role === r.id);
         const current = value.find(a => a.work_role === r.id)?.user_id || '';
         return (
@@ -1435,76 +1359,319 @@ function PackagePicker({ packages, value, onChange }) {
   );
 }
 
-function AddProjectModal({ clients, services, packages, workers, onClose, onCreate }) {
-  const today = perthParts(new Date().toISOString()).date;
-  const [form, setForm] = useState({ name: '', client_id: '', second_client_id: '', shoot_date: today, due_date: '', editor_due_at: null, selectedPackages: [], selectedServices: [], people: [] });
-  const allServices = servicesFor(form.selectedPackages, form.selectedServices, packages);
-  const hasSitePlan = allServices.some(sn => services.find(s => s.name === sn)?.tasks.some(t => t.toLowerCase().includes('site plan')));
-  const previewTasks = allServices.flatMap(sn => services.find(s => s.name === sn)?.tasks || []);
-  const filteredTasks = hasSitePlan ? previewTasks.filter(t => !(t.toLowerCase().includes('floor plan') && t.toLowerCase().includes('client'))) : previewTasks;
-  const create = () => {
-    if (!form.name || !form.client_id || !form.due_date || !allServices.length) { alert('Fill in the name, client, client due date and at least one package or service'); return; }
-    if (form.second_client_id && form.second_client_id === form.client_id) { alert('The second client is the same as the main client'); return; }
-    const serviceTypes = [...new Set(filteredTasks.map(t => { const m = t.match(/Submit (.+?) to (editor|client)/i); return m ? m[1] : null; }).filter(Boolean))];
-    const tasks = filteredTasks.map(tt => ({ text: tt, is_editor_task: tt.toLowerCase().includes('editor'), is_client_task: tt.toLowerCase().includes('client') }));
-    onCreate({ name: form.name, client_id: form.client_id, second_client_id: form.second_client_id || null, shoot_date: form.shoot_date || today, due_date: form.due_date, editor_due_at: form.editor_due_at, packages: form.selectedPackages, services: allServices, service_types: serviceTypes }, tasks, form.people);
-  };
+// ---------- Projects: list, project page and the project form ----------
+
+const PROJECT_VIEWS = [
+  { id: 'open', label: 'Open', test: p => p.status !== 'completed' },
+  { id: 'revision', label: 'Revisions', test: p => p.status === 'revision' },
+  { id: 'unassigned', label: 'Nobody assigned', test: p => p.status !== 'completed' && !(p.assignments || []).length },
+  { id: 'completed', label: 'Completed', test: p => p.status === 'completed' },
+  { id: 'all', label: 'All', test: () => true }
+];
+const STATUS_META = {
+  progress: { label: 'In progress', dot: 'bg-amber-400', pill: 'bg-amber-50 text-amber-700' },
+  revision: { label: 'Revision', dot: 'bg-red-500', pill: 'bg-red-50 text-red-700' },
+  completed: { label: 'Completed', dot: 'bg-green-500', pill: 'bg-green-50 text-green-700' }
+};
+const statusLabel = (p) => (p.status === 'completed' && p.manually_completed ? 'Completed (by hand)' : (STATUS_META[p.status] || STATUS_META.progress).label);
+const ROLE_SHORT = { shooter: 'Shooter', photo_editor: 'Photo editor', video_editor: 'Video editor', floor_plan_editor: 'Floor plans' };
+const initials = (name = '') => name.split(/[\s@._-]+/).filter(Boolean).slice(0, 2).map(s => s[0].toUpperCase()).join('') || '?';
+const hasFloorPlan = (list) => (list || []).some(x => /floor ?plan|site ?plan/i.test(x || ''));
+// Jobs worth showing for a project: hide floor plans unless one is booked (or someone is already on it)
+const rolesFor = (serviceList, assignments = []) => db.WORK_ROLES.filter(r => r.id !== 'floor_plan_editor' || hasFloorPlan(serviceList) || assignments.some(a => a.work_role === r.id));
+// "Tomorrow", "3 days", "2d overdue" for a plain date
+const dueText = (d) => (d ? formatDueDate(d) : '');
+
+function Person({ name, role }) {
+  return <span className="inline-flex items-center gap-1.5 bg-gray-50 border rounded-full pl-0.5 pr-2 py-0.5 text-xs whitespace-nowrap"><span className="w-5 h-5 rounded-full bg-purple-600 text-white text-[10px] font-semibold flex items-center justify-center">{initials(name)}</span><span className="text-gray-800">{name}</span>{role && <span className="text-gray-400">· {role}</span>}</span>;
+}
+
+function Assignees({ project, workerName }) {
+  const list = [...(project.assignments || [])].sort((a, b) => db.WORK_ROLES.findIndex(r => r.id === a.work_role) - db.WORK_ROLES.findIndex(r => r.id === b.work_role));
+  if (!list.length) return <span className="inline-flex items-center gap-1 text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-full px-2 py-0.5">⚠️ Nobody assigned</span>;
+  return <div className="flex flex-wrap gap-1">{list.map(a => <Person key={a.user_id + a.work_role} name={workerName(a.user_id)} role={ROLE_SHORT[a.work_role]} />)}</div>;
+}
+
+function ProjectRow({ project, client, workerName, onOpen }) {
+  const meta = STATUS_META[project.status] || STATUS_META.progress;
+  const done = project.tasks?.filter(t => t.completed).length || 0;
+  const total = project.tasks?.length || 0;
+  const editorOpen = (project.tasks || []).some(t => t.is_editor_task && !t.completed);
+  const open = project.status !== 'completed';
   return (
-    <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"><div className="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] overflow-auto"><div className="p-4 border-b flex justify-between"><h2 className="text-lg font-bold">New Project</h2><button onClick={onClose} className="text-2xl text-gray-400">&times;</button></div><div className="p-4 space-y-4">
-      <div><label className="block text-sm font-medium mb-1">Project Name</label><input value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} className="w-full border rounded-lg px-3 py-2" /></div>
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-        <div><label className="block text-sm font-medium mb-1">Client (billed)</label><select value={form.client_id} onChange={e => setForm({ ...form, client_id: e.target.value })} className="w-full border rounded-lg px-3 py-2"><option value="">Select...</option>{clients.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select>{form.client_id && (() => { const c = clients.find(x => x.id === form.client_id); return c && <p className="text-xs text-gray-500 mt-1">{c.price_tier === 'old' ? 'Old' : 'New'} prices · files go to {deliveryEmails(c).join(', ')}</p>; })()}</div>
-        <div><label className="block text-sm font-medium mb-1">Second client <span className="text-gray-400 font-normal">(optional)</span></label><select value={form.second_client_id} onChange={e => setForm({ ...form, second_client_id: e.target.value })} className="w-full border rounded-lg px-3 py-2"><option value="">None</option>{clients.filter(c => c.id !== form.client_id).map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></div>
+    <button onClick={onOpen} className="w-full text-left bg-white rounded-xl border hover:border-purple-300 hover:shadow-sm transition px-3 sm:px-4 py-3 grid grid-cols-1 md:grid-cols-12 gap-2 md:gap-4 items-center">
+      <div className="md:col-span-4 flex items-center gap-3 min-w-0">
+        <span className={`w-2.5 h-2.5 rounded-full flex-shrink-0 ${meta.dot}`} />
+        <div className="min-w-0">
+          <p className="font-semibold truncate">{project.name}</p>
+          <p className="text-xs text-gray-500 truncate">{client?.name || <span className="text-red-500">⚠️ No client</span>}{project.services?.length ? ` · ${project.services.join(', ')}` : ''}</p>
+        </div>
       </div>
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-        <div><label className="block text-sm font-medium mb-1">Shoot date</label><AuDateInput value={form.shoot_date} onChange={v => setForm(f => ({ ...f, shoot_date: v }))} /></div>
-        <div><label className="block text-sm font-medium mb-1">Client due</label><AuDateInput value={form.due_date} onChange={v => setForm(f => ({ ...f, due_date: v }))} /></div>
-        <div className="sm:col-span-2"><label className="block text-sm font-medium mb-1">Editor due <span className="text-gray-400 font-normal">(date + time)</span></label><EditorDueInput value={form.editor_due_at} onChange={v => setForm(f => ({ ...f, editor_due_at: v }))} /></div>
+      <div className="md:col-span-4 pl-5 md:pl-0"><Assignees project={project} workerName={workerName} /></div>
+      <div className="md:col-span-4 pl-5 md:pl-0 flex flex-wrap md:justify-end items-center gap-1.5 text-xs">
+        {project.shoot_date && <span className="text-gray-500">Shoot {formatAuDate(project.shoot_date).slice(0, 5)}</span>}
+        {open && project.editor_due_at && editorOpen && <span title={`Editor due ${formatPerthDateTime(project.editor_due_at)}`} className={`px-2 py-0.5 rounded-full ${new Date(project.editor_due_at) < new Date() ? 'bg-orange-500 text-white' : 'bg-blue-50 text-blue-700'}`}>{formatEditorDue(project.editor_due_at)}</span>}
+        {open && project.due_date && <span title={`Client due ${formatAuDate(project.due_date)}`} className={`px-2 py-0.5 rounded-full ${isOverdue(project.due_date, project.status) ? 'bg-red-500 text-white' : 'bg-gray-100 text-gray-600'}`}>Client {dueText(project.due_date).toLowerCase()}</span>}
+        {project.status !== 'progress' && <span className={`px-2 py-0.5 rounded-full ${meta.pill}`}>{statusLabel(project)}</span>}
+        <span className="text-gray-400 tabular-nums">{done}/{total}</span>
       </div>
-      <PackagePicker packages={packages} value={form.selectedPackages} onChange={v => setForm(f => ({ ...f, selectedPackages: v }))} />
-      <div><label className="block text-sm font-medium mb-2">{packages.length ? 'Extra services' : 'Services'}</label><div className="grid grid-cols-2 gap-2">{services.map(s => { const inPackage = servicesFor(form.selectedPackages, [], packages).includes(s.name); return <label key={s.id} className={`flex items-center gap-2 p-2 rounded-lg border-2 cursor-pointer ${form.selectedServices.includes(s.name) || inPackage ? 'border-purple-400 bg-purple-50' : 'border-gray-200'}`}><input type="checkbox" disabled={inPackage} checked={inPackage || form.selectedServices.includes(s.name)} onChange={e => setForm({ ...form, selectedServices: e.target.checked ? [...form.selectedServices, s.name] : form.selectedServices.filter(x => x !== s.name) })} className="w-4 h-4" /><span className="text-sm">{s.name}{inPackage && <span className="text-xs text-gray-400"> (in package)</span>}</span></label>; })}</div></div>
-      <div><label className="block text-sm font-medium mb-2">People</label><PeoplePicker workers={workers} value={form.people} onChange={v => setForm(f => ({ ...f, people: v }))} /></div>
-      {filteredTasks.length > 0 && <div className="bg-blue-50 border border-blue-200 rounded-lg p-3"><p className="text-sm font-medium text-blue-800 mb-2">📋 This will create:</p><ul className="text-xs text-blue-700 space-y-1 max-h-40 overflow-auto">{filteredTasks.map((t, i) => <li key={i}>• {t}</li>)}</ul>{hasSitePlan && <p className="text-xs text-orange-600 mt-2">ℹ️ Floor Plan client upload removed (Site Plan replaces it)</p>}</div>}
-      <button onClick={create} className="w-full bg-purple-600 text-white py-3 rounded-lg font-medium">Create Project</button>
-    </div></div></div>
+    </button>
   );
 }
 
-function EditProjectModal({ project, clients, services, packages, onClose, onSave }) {
-  const [form, setForm] = useState({
-    name: project.name,
-    due_date: project.due_date,
-    shoot_date: project.shoot_date,
-    editor_due_at: project.editor_due_at,
-    client_id: project.client_id,
-    second_client_id: project.second_client_id || '',
-    packages: project.packages || [],
-    services: project.services || []
-  });
-  const save = () => {
-    if (form.second_client_id && form.second_client_id === form.client_id) { alert('The second client is the same as the main client'); return; }
-    onSave({ ...form, second_client_id: form.second_client_id || null });
-  };
-  return <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"><div className="bg-white rounded-2xl max-w-lg w-full max-h-[90vh] overflow-auto"><div className="p-4 border-b flex justify-between"><h2 className="text-lg font-bold">Edit Project</h2><button onClick={onClose} className="text-2xl text-gray-400">&times;</button></div><div className="p-4 space-y-4">
-    <div><label className="block text-sm font-medium mb-1">Name</label><input value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} className="w-full border rounded-lg px-3 py-2" /></div>
-    <div className="grid grid-cols-2 gap-3">
-      <div><label className="block text-sm font-medium mb-1">Shoot date</label><AuDateInput value={form.shoot_date} onChange={v => setForm(f => ({ ...f, shoot_date: v }))} /></div>
-      <div><label className="block text-sm font-medium mb-1">Client due</label><AuDateInput value={form.due_date} onChange={v => setForm(f => ({ ...f, due_date: v }))} /></div>
+function Card({ title, action, onAction, children, className = '' }) {
+  return (
+    <section className={`bg-white rounded-xl border ${className}`}>
+      <div className="flex justify-between items-center px-4 py-2.5 border-b"><h3 className="text-sm font-semibold text-gray-800">{title}</h3>{action && <button onClick={onAction} className="text-xs font-medium text-purple-600 hover:text-purple-800">{action}</button>}</div>
+      <div className="p-4">{children}</div>
+    </section>
+  );
+}
+
+function InfoRow({ label, children }) {
+  return <div className="flex justify-between gap-3 py-1 text-sm"><span className="text-gray-500">{label}</span><span className="text-right text-gray-900">{children}</span></div>;
+}
+
+function DeliverableCard({ project, t, progress, onUpload, onRemove, onDelete }) {
+  const inputId = `file-${t.id}`;
+  const state = t.sent ? 'sent' : t.file_url === 'uploading' ? 'uploading' : t.file_url ? 'ready' : 'empty';
+  const style = { sent: 'border-green-200 bg-green-50/50', ready: 'border-amber-200 bg-amber-50/50', uploading: 'border-blue-200 bg-blue-50/40', empty: 'border-gray-200' }[state];
+  const badge = { sent: <span className="text-green-700">✓ Sent</span>, ready: <span className="text-amber-700">Ready to send</span>, uploading: <span className="text-blue-600">Uploading…</span>, empty: <span className="text-gray-400">Waiting for files</span> }[state];
+  return (
+    <div className={`rounded-lg border p-3 ${style}`}>
+      <div className="flex justify-between items-center gap-2 mb-2"><span className="font-medium text-sm flex-1 truncate">{taskLabel(t)}</span><span className="text-xs">{badge}</span>{state !== 'uploading' && <button title="Delete task" onClick={onDelete} className="text-gray-300 hover:text-red-500 text-sm">🗑️</button>}</div>
+      {state === 'empty' ? (
+        <div
+          className="border-2 border-dashed border-gray-200 rounded-lg p-3 text-center cursor-pointer hover:bg-gray-50 hover:border-purple-400 transition-colors"
+          onDragOver={e => { e.preventDefault(); e.currentTarget.classList.add('border-purple-500', 'bg-purple-50'); }}
+          onDragLeave={e => { e.preventDefault(); e.currentTarget.classList.remove('border-purple-500', 'bg-purple-50'); }}
+          onDrop={e => { e.preventDefault(); e.currentTarget.classList.remove('border-purple-500', 'bg-purple-50'); if (e.dataTransfer.files?.length) onUpload(e.dataTransfer.files); }}
+          onClick={() => document.getElementById(inputId).click()}
+        >
+          <p className="text-gray-500 text-sm">Drop files or click to upload</p>
+          <input id={inputId} type="file" multiple className="hidden" onChange={e => e.target.files?.length && onUpload(e.target.files)} />
+        </div>
+      ) : (
+        <div>
+          <p className="text-sm text-gray-700 truncate">📎 {t.file_name}</p>
+          {state !== 'uploading' && <div className="flex gap-3 mt-1"><a href={t.file_url} target="_blank" rel="noopener noreferrer" download className="text-xs text-purple-600 hover:underline">Download</a>{state === 'ready' && <button onClick={onRemove} className="text-xs text-red-500">Remove</button>}</div>}
+          {progress && (
+            <div className="mt-2">
+              <div className="h-1.5 bg-gray-200 rounded-full overflow-hidden"><div className="h-full bg-purple-600 transition-all" style={{ width: `${progress.progress}%` }} /></div>
+              <div className="flex justify-between text-xs text-gray-500 mt-1"><span>{progress.progress}% {progress.totalFiles > 1 ? `(${progress.currentFile}/${progress.totalFiles})` : ''}</span><span>{progress.speed > 0 ? `${(progress.speed / 1024 / 1024).toFixed(1)} MB/s` : ''}</span></div>
+            </div>
+          )}
+        </div>
+      )}
     </div>
-    <div><label className="block text-sm font-medium mb-1">Editor due (date + time)</label><EditorDueInput value={form.editor_due_at} onChange={v => setForm(f => ({ ...f, editor_due_at: v }))} />{form.editor_due_at && <button type="button" onClick={() => setForm(f => ({ ...f, editor_due_at: null }))} className="text-xs text-gray-500 mt-1 underline">Clear editor due</button>}</div>
-    <div><label className="block text-sm font-medium mb-1">Client (billed)</label><select value={form.client_id || ''} onChange={e => setForm({ ...form, client_id: e.target.value || null })} className={`w-full border rounded-lg px-3 py-2 ${!form.client_id ? 'border-red-300 bg-red-50' : ''}`}><option value="">Select client...</option>{clients.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select>{!form.client_id && <p className="text-xs text-red-500 mt-1">⚠️ Please assign a client</p>}</div>
-    <div><label className="block text-sm font-medium mb-1">Second client <span className="text-gray-400 font-normal">(optional, also gets the files)</span></label><select value={form.second_client_id} onChange={e => setForm({ ...form, second_client_id: e.target.value })} className="w-full border rounded-lg px-3 py-2"><option value="">None</option>{clients.filter(c => c.id !== form.client_id).map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></div>
-    <PackagePicker packages={packages} value={form.packages} onChange={v => setForm(f => ({ ...f, packages: v }))} />
-    <div><label className="block text-sm font-medium mb-2">Services</label><div className="grid grid-cols-2 gap-2 max-h-40 overflow-auto">{services.map(s => <label key={s.id} className={`flex items-center gap-2 p-2 rounded-lg border-2 cursor-pointer text-sm ${form.services.includes(s.name) ? 'border-purple-400 bg-purple-50' : 'border-gray-200'}`}><input type="checkbox" checked={form.services.includes(s.name)} onChange={e => setForm({ ...form, services: e.target.checked ? [...form.services, s.name] : form.services.filter(x => x !== s.name) })} className="w-4 h-4" /><span>{s.name}</span></label>)}</div><p className="text-xs text-gray-400 mt-1">To add a service's tasks, use "+ Add task" on the project</p></div>
-    <button onClick={save} className="w-full bg-purple-600 text-white py-3 rounded-lg font-medium">Save</button>
-  </div></div></div>;
+  );
+}
+
+function ProjectView({ project, client, workerName, uploadProgress, onBack, onMenu, onModal, onToggleTask, onUpload, onRemoveFile, onManualComplete }) {
+  const meta = STATUS_META[project.status] || STATUS_META.progress;
+  const editorTasks = project.tasks?.filter(t => t.is_editor_task) || [];
+  const clientTasks = project.tasks?.filter(t => t.is_client_task) || [];
+  const readyToSend = clientTasks.filter(t => t.file_url && t.file_url !== 'uploading' && !t.sent);
+  const editorDone = editorTasks.filter(t => t.completed).length;
+  const serviceTypes = project.service_types?.length ? project.service_types : getServiceTypesFromTasks(project.tasks);
+  const roles = rolesFor(project.services, project.assignments);
+  const open = project.status !== 'completed';
+  return (
+    <div className="flex-1 overflow-auto">
+      <header className="bg-white border-b px-3 sm:px-6 py-3 sticky top-0 z-10">
+        <div className="flex items-center gap-2 text-sm mb-1"><button onClick={onMenu} className="lg:hidden text-xl mr-1">☰</button><button onClick={onBack} className="text-purple-600 hover:text-purple-800">← Projects</button></div>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap"><h1 className="text-xl font-bold truncate">{project.name}</h1><span className={`text-xs px-2 py-0.5 rounded-full ${meta.pill}`}>{statusLabel(project)}</span></div>
+            <p className="text-sm text-gray-500">{client?.name || <span className="text-red-500">⚠️ No client, edit the project to pick one</span>}{project.packages?.length ? ` · ${project.packages.join(', ')}` : ''}{project.services?.length ? ` · ${project.services.join(', ')}` : ''}</p>
+          </div>
+          <div className="flex gap-2">
+            <button onClick={() => onModal({ type: 'editProject', project })} className="border rounded-lg px-3 py-1.5 text-sm hover:bg-gray-50">Edit project</button>
+            {project.manually_completed
+              ? <button onClick={() => onManualComplete(false)} className="border rounded-lg px-3 py-1.5 text-sm hover:bg-gray-50">↩️ Undo completed</button>
+              : open && <button onClick={() => { if (confirm(`Mark "${project.name}" as completed? Any unticked tasks stay as they are.`)) onManualComplete(true); }} className="border border-green-300 text-green-700 rounded-lg px-3 py-1.5 text-sm hover:bg-green-50">✓ Mark completed</button>}
+          </div>
+        </div>
+      </header>
+
+      <div className="p-3 sm:p-6 grid grid-cols-1 lg:grid-cols-3 gap-4 items-start">
+        <div className="lg:col-span-2 space-y-4">
+          <Card title={`Editing ${editorTasks.length ? `(${editorDone}/${editorTasks.length} done)` : ''}`} action="+ Add task" onAction={() => onModal({ type: 'addTask', project })}>
+            {editorTasks.length > 0 && <div className="h-1.5 bg-gray-100 rounded-full overflow-hidden mb-3"><div className="h-full bg-green-500" style={{ width: `${Math.round(editorDone / editorTasks.length * 100)}%` }} /></div>}
+            <div className="divide-y">
+              {editorTasks.map(t => <div key={t.id} className="flex items-center gap-2 py-2"><label className="flex items-center gap-3 flex-1 cursor-pointer text-sm"><input type="checkbox" checked={t.completed} onChange={() => onToggleTask(t)} className="w-4 h-4 accent-purple-600" /><span className={t.completed ? 'line-through text-gray-400' : ''}>{t.text.replace(/^Submit /, '').replace(/ to editor$/, '')}</span></label><button title="Delete task" onClick={() => onModal({ type: 'deleteTask', project, task: t })} className="text-gray-300 hover:text-red-500 text-sm px-1">🗑️</button></div>)}
+            </div>
+            {!editorTasks.length && <p className="text-gray-400 text-sm">No editing tasks</p>}
+          </Card>
+
+          <Card title="Deliver to client">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <p className="text-xs text-gray-500 min-w-0">Goes to: {deliveryEmails(client).join(', ') || <span className="text-red-500">no email on the client</span>}</p>
+              <div className="flex gap-2">
+                {clientTasks.some(t => t.sent) && <button onClick={() => onModal({ type: 'resend', project, client })} className="border border-blue-300 text-blue-700 px-3 py-1.5 rounded-lg text-xs hover:bg-blue-50">Resend all</button>}
+                {readyToSend.length > 0 && <button onClick={() => onModal({ type: 'sendToClient', project, tasks: readyToSend, client })} className="bg-green-600 hover:bg-green-700 text-white px-3 py-1.5 rounded-lg text-xs font-medium">📤 Send {readyToSend.length} file{readyToSend.length > 1 ? 's' : ''}</button>}
+              </div>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {clientTasks.map(t => <DeliverableCard key={t.id} project={project} t={t} progress={uploadProgress[`${project.id}-${t.id}`]} onUpload={files => onUpload(t, files)} onRemove={() => onRemoveFile(t)} onDelete={() => onModal({ type: 'deleteTask', project, task: t })} />)}
+            </div>
+            {!clientTasks.length && <p className="text-gray-400 text-sm">Nothing to deliver yet. Use "+ Add task" above.</p>}
+          </Card>
+
+          <Card title="Revisions" action="+ Add revision" onAction={() => onModal({ type: 'addRevision', project, serviceTypes })}>
+            {project.revisions?.length ? <div className="divide-y">{project.revisions.map(r => <div key={r.id} className="flex items-start gap-2 py-2 text-sm"><p className="flex-1"><span className="font-medium text-purple-700">{r.type}:</span> {r.note}</p><button onClick={() => onModal({ type: 'editRevision', project, revision: r, serviceTypes })} className="text-xs text-purple-600">Edit</button></div>)}</div> : <p className="text-gray-400 text-sm">No revisions</p>}
+          </Card>
+        </div>
+
+        <div className="space-y-4">
+          <Card title="Dates" action="Edit" onAction={() => onModal({ type: 'editProject', project })}>
+            <InfoRow label="Shoot">{formatAuDate(project.shoot_date) || '-'}</InfoRow>
+            <InfoRow label="Editor due">{project.editor_due_at ? <>{formatPerthDateTime(project.editor_due_at)}{open && editorTasks.some(t => !t.completed) && <span className={`block text-xs ${new Date(project.editor_due_at) < new Date() ? 'text-orange-600' : 'text-gray-400'}`}>{formatEditorDue(project.editor_due_at).replace(/^Editor /, '')}</span>}</> : <span className="text-gray-400">Not set</span>}</InfoRow>
+            <InfoRow label="Client due">{project.due_date ? <>{formatAuDate(project.due_date)}{open && <span className={`block text-xs ${isOverdue(project.due_date, project.status) ? 'text-red-600' : 'text-gray-400'}`}>{dueText(project.due_date)}</span>}</> : '-'}</InfoRow>
+          </Card>
+
+          <Card title="Team" action="Change" onAction={() => onModal({ type: 'people', project })}>
+            <div className="space-y-2">
+              {roles.map(r => { const people = (project.assignments || []).filter(a => a.work_role === r.id); return <div key={r.id} className="flex justify-between items-center gap-2 text-sm"><span className="text-gray-500">{r.label}</span>{people.length ? <div className="flex flex-wrap justify-end gap-1">{people.map(a => <Person key={a.user_id} name={workerName(a.user_id)} />)}</div> : <button onClick={() => onModal({ type: 'people', project })} className="text-xs text-amber-700">Not assigned</button>}</div>; })}
+            </div>
+          </Card>
+
+          <ProjectBrief project={project} client={client} onEdit={() => onModal({ type: 'brief', project })} />
+
+          <Card title="Client" action={client ? 'Edit client' : null} onAction={() => onModal({ type: 'client', client })}>
+            {client ? <div className="text-sm space-y-1.5">
+              <p className="font-medium">{client.name} <span className={`ml-1 text-xs px-1.5 py-0.5 rounded ${client.price_tier === 'old' ? 'bg-amber-50 text-amber-700' : 'bg-green-50 text-green-700'}`}>{client.price_tier === 'old' ? 'Old prices' : 'New prices'}</span></p>
+              {client.phone && <p className="text-gray-600">📞 {client.phone}</p>}
+              {client.notes && <p className="text-gray-600 whitespace-pre-wrap text-xs bg-gray-50 rounded p-2">{client.notes}</p>}
+              {client.assets?.length > 0 && <div className="pt-1 space-y-0.5">{client.assets.map(a => <a key={a.id} href={a.url} target="_blank" rel="noopener noreferrer" className="block truncate text-xs text-purple-700 hover:underline">{clientFileKindLabel(a.asset_type).split(' ')[0]} {a.name}</a>)}</div>}
+            </div> : <p className="text-sm text-gray-400">No client</p>}
+          </Card>
+
+          <div className="text-right"><button onClick={() => onModal({ type: 'deleteProject', project })} className="text-xs text-gray-400 hover:text-red-600">Delete project</button></div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function FormSection({ n, title, hint, children }) {
+  return (
+    <section>
+      <div className="flex items-baseline gap-2 mb-3"><span className="w-6 h-6 flex-shrink-0 rounded-full bg-purple-100 text-purple-700 text-xs font-semibold flex items-center justify-center">{n}</span><h3 className="font-semibold">{title}</h3>{hint && <span className="text-xs text-gray-400">{hint}</span>}</div>
+      <div className="sm:pl-8 space-y-3">{children}</div>
+    </section>
+  );
+}
+const Field = ({ label, hint, children }) => <div><label className="block text-sm text-gray-600 mb-1">{label}{hint && <span className="text-gray-400"> {hint}</span>}</label>{children}</div>;
+
+// One form for making and editing a project
+function ProjectFormModal({ project, clients, services, packages, workers, onClose, onSubmit }) {
+  const editing = !!project;
+  const today = perthParts(new Date().toISOString()).date;
+  const startPackages = project?.packages || [];
+  const [form, setForm] = useState({
+    name: project?.name || '',
+    client_id: project?.client_id || '',
+    shoot_date: project?.shoot_date || today,
+    due_date: project?.due_date || '',
+    editor_due_at: project?.editor_due_at || null,
+    packages: startPackages,
+    extras: (project?.services || []).filter(s => !servicesFor(startPackages, [], packages).includes(s)),
+    people: (project?.assignments || []).map(a => ({ user_id: a.user_id, work_role: a.work_role })),
+    brief_music: '', brief_notes: '', brief_floor_plan: '',
+    briefFiles: []
+  });
+  const [busy, setBusy] = useState(false);
+  const [tried, setTried] = useState(false);
+  const set = (k, v) => setForm(f => ({ ...f, [k]: v }));
+  const fromPackages = servicesFor(form.packages, [], packages);
+  const allServices = servicesFor(form.packages, form.extras, packages);
+  const floorPlan = hasFloorPlan(allServices);
+  const client = clients.find(c => c.id === form.client_id);
+  // Tasks a new project gets (a site plan replaces the client floor plan upload)
+  const hasSitePlan = allServices.some(sn => services.find(s => s.name === sn)?.tasks.some(t => t.toLowerCase().includes('site plan')));
+  const previewTasks = allServices.flatMap(sn => services.find(s => s.name === sn)?.tasks || []).filter(t => !(hasSitePlan && t.toLowerCase().includes('floor plan') && t.toLowerCase().includes('client')));
+  const missing = [!form.name.trim() && 'property / project name', !form.client_id && 'client', !allServices.length && 'what\'s booked', !form.due_date && 'client due date'].filter(Boolean);
+  const toggleService = (name) => set('extras', form.extras.includes(name) ? form.extras.filter(x => x !== name) : [...form.extras, name]);
+  const submit = async () => {
+    setTried(true);
+    if (missing.length) return;
+    setBusy(true);
+    const base = { name: form.name.trim(), client_id: form.client_id, shoot_date: form.shoot_date || today, due_date: form.due_date, editor_due_at: form.editor_due_at, packages: form.packages, services: allServices };
+    const people = form.people.filter(a => rolesFor(allServices, form.people).some(r => r.id === a.work_role));
+    try {
+      if (editing) { await onSubmit(base, people); return; }
+      const serviceTypes = [...new Set(previewTasks.map(t => t.match(/Submit (.+?) to (editor|client)/i)?.[1]).filter(Boolean))];
+      const tasks = previewTasks.map(tt => ({ text: tt, is_editor_task: tt.toLowerCase().includes('editor'), is_client_task: tt.toLowerCase().includes('client') }));
+      const brief = { brief_music: form.brief_music.trim() || null, brief_notes: form.brief_notes.trim() || null, brief_floor_plan: floorPlan ? (form.brief_floor_plan.trim() || null) : null };
+      await onSubmit({ ...base, ...brief, service_types: serviceTypes }, people, tasks, form.briefFiles.filter(f => f.section !== 'floor_plan' || floorPlan));
+    } finally { setBusy(false); }
+  };
+  const briefSectionsNew = BRIEF_SECTIONS.filter(s => s.id !== 'floor_plan' || floorPlan);
+  return (
+    <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-0 sm:p-4">
+      <div className="bg-white sm:rounded-2xl max-w-2xl w-full h-full sm:h-auto sm:max-h-[92vh] flex flex-col">
+        <div className="px-5 py-4 border-b flex justify-between items-center"><h2 className="text-lg font-bold">{editing ? `Edit ${project.name}` : 'New project'}</h2><button onClick={onClose} className="text-2xl text-gray-400">&times;</button></div>
+        <div className="flex-1 overflow-auto px-5 py-5 space-y-7">
+          <FormSection n={1} title="Client and property">
+            <Field label="Client">
+              <select value={form.client_id} onChange={e => set('client_id', e.target.value)} className={`w-full border rounded-lg px-3 py-2 ${tried && !form.client_id ? 'border-red-400' : ''}`}><option value="">Pick a client…</option>{clients.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select>
+              {client && <p className="text-xs text-gray-500 mt-1">{client.price_tier === 'old' ? 'Old' : 'New'} prices · files go to {deliveryEmails(client).join(', ') || 'no email yet'}</p>}
+            </Field>
+            <Field label="Property address or project name"><input value={form.name} onChange={e => set('name', e.target.value)} placeholder="e.g. 12 Smith St, Subiaco" className={`w-full border rounded-lg px-3 py-2 ${tried && !form.name.trim() ? 'border-red-400' : ''}`} /></Field>
+          </FormSection>
+
+          <FormSection n={2} title="What's booked" hint="pick a package, services, or both">
+            {packages.length > 0 && <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">{packages.map(p => { const on = form.packages.includes(p.name); return <button type="button" key={p.id} onClick={() => set('packages', on ? form.packages.filter(x => x !== p.name) : [...form.packages, p.name])} className={`text-left p-3 rounded-lg border-2 ${on ? 'border-purple-500 bg-purple-50' : 'border-gray-200 hover:border-gray-300'}`}><span className="font-medium text-sm">{on ? '✓ ' : ''}{p.name}</span><span className="block text-xs text-gray-500">{p.services.join(', ')}</span></button>; })}</div>}
+            <div className="flex flex-wrap gap-2">{services.map(s => { const inPkg = fromPackages.includes(s.name); const on = inPkg || form.extras.includes(s.name); return <button type="button" key={s.id} disabled={inPkg} onClick={() => toggleService(s.name)} title={inPkg ? 'Included in the package' : ''} className={`px-3 py-1.5 rounded-full text-sm border ${on ? 'bg-purple-600 border-purple-600 text-white' : 'bg-white border-gray-300 hover:border-purple-400'} ${inPkg ? 'opacity-70' : ''}`}>{on ? '✓ ' : ''}{s.name}</button>; })}</div>
+            {!editing && previewTasks.length > 0 && <details className="text-xs text-gray-500"><summary className="cursor-pointer">Creates {previewTasks.length} task{previewTasks.length > 1 ? 's' : ''}</summary><ul className="mt-1 space-y-0.5 pl-4 list-disc">{previewTasks.map((t, i) => <li key={i}>{t}</li>)}</ul></details>}
+            {editing && <p className="text-xs text-gray-400">Changing this doesn't add or remove tasks. Use "+ Add task" on the project for that.</p>}
+          </FormSection>
+
+          <FormSection n={3} title="Dates">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <Field label="Shoot date"><AuDateInput value={form.shoot_date} onChange={v => set('shoot_date', v)} /></Field>
+              <Field label="Client due" hint="(internal)"><AuDateInput value={form.due_date} onChange={v => set('due_date', v)} className={tried && !form.due_date ? 'border-red-400' : ''} /></Field>
+            </div>
+            <Field label="Editor due" hint="(date and time, reminders use this)"><EditorDueInput value={form.editor_due_at} onChange={v => set('editor_due_at', v)} />{form.editor_due_at && <button type="button" onClick={() => set('editor_due_at', null)} className="text-xs text-gray-400 mt-1 underline">Clear</button>}</Field>
+          </FormSection>
+
+          <FormSection n={4} title="Who's on it">
+            <PeoplePicker workers={workers} roles={rolesFor(allServices, form.people)} value={form.people} onChange={v => set('people', v)} />
+          </FormSection>
+
+          {!editing && (
+            <FormSection n={5} title="Brief" hint="optional">
+              {briefSectionsNew.map(s => {
+                const files = form.briefFiles.filter(f => f.section === s.id);
+                const inputId = `new-brief-${s.id}`;
+                return (
+                  <div key={s.id}>
+                    <div className="flex justify-between items-end mb-1"><label className="text-sm text-gray-600">{s.label}</label><button type="button" onClick={() => document.getElementById(inputId).click()} className="text-xs text-purple-600">+ Attach files</button><input id={inputId} type="file" multiple className="hidden" onChange={e => { const list = Array.from(e.target.files || []); set('briefFiles', [...form.briefFiles, ...list.map(file => ({ file, section: s.id }))]); e.target.value = ''; }} /></div>
+                    <textarea value={form[s.field]} onChange={e => set(s.field, e.target.value)} rows={2} placeholder={s.placeholder} className="w-full border rounded-lg px-3 py-2 text-sm" />
+                    {files.length > 0 && <div className="flex flex-wrap gap-1.5 mt-1">{files.map((f, i) => <span key={i} className="inline-flex items-center gap-1 bg-gray-50 border rounded-full px-2 py-0.5 text-xs">📎 {f.file.name}<button type="button" onClick={() => set('briefFiles', form.briefFiles.filter(x => x !== f))} className="text-gray-400 hover:text-red-500">&times;</button></span>)}</div>}
+                  </div>
+                );
+              })}
+              {!floorPlan && <p className="text-xs text-gray-400">Floor plan instructions show up here when a floor plan is booked.</p>}
+            </FormSection>
+          )}
+        </div>
+        <div className="px-5 py-3 border-t bg-gray-50 sm:rounded-b-2xl flex items-center gap-3">
+          <p className="flex-1 text-xs text-red-600">{tried && missing.length ? `Still needed: ${missing.join(', ')}` : ''}</p>
+          <button onClick={onClose} className="px-4 py-2 rounded-lg border bg-white text-sm">Cancel</button>
+          <button onClick={submit} disabled={busy} className="px-5 py-2 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-sm font-medium disabled:opacity-50">{busy ? 'Saving…' : editing ? 'Save changes' : 'Create project'}</button>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 function PeopleModal({ project, workers, onClose, onSave }) {
   const [people, setPeople] = useState((project.assignments || []).map(a => ({ user_id: a.user_id, work_role: a.work_role })));
   const [busy, setBusy] = useState(false);
   return <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"><div className="bg-white rounded-2xl max-w-lg w-full max-h-[90vh] overflow-auto"><div className="p-4 border-b flex justify-between"><h2 className="text-lg font-bold">People on {project.name}</h2><button onClick={onClose} className="text-2xl text-gray-400">&times;</button></div><div className="p-4 space-y-4">
-    <PeoplePicker workers={workers} value={people} onChange={setPeople} />
+    <PeoplePicker workers={workers} roles={rolesFor(project.services, project.assignments)} value={people} onChange={setPeople} />
     <p className="text-xs text-gray-400">Add people (and the jobs they do) on the Team page.</p>
     <button disabled={busy} onClick={async () => { setBusy(true); await onSave(people); }} className="w-full bg-purple-600 text-white py-3 rounded-lg font-medium disabled:opacity-50">{busy ? 'Saving...' : 'Save'}</button>
   </div></div></div>;
@@ -1525,37 +1692,35 @@ function FileChips({ files, onRemove }) {
   return <div className="flex flex-wrap gap-1.5 mt-1">{files.map(f => <span key={f.url} className="inline-flex items-center gap-1 bg-white border rounded-full px-2 py-0.5 text-xs max-w-full"><a href={f.url} target="_blank" rel="noopener noreferrer" className="text-purple-700 hover:underline truncate">📎 {f.name}</a>{onRemove && <button title="Remove" onClick={() => { if (confirm(`Remove ${f.name}?`)) onRemove(f); }} className="text-gray-400 hover:text-red-500">&times;</button>}</span>)}</div>;
 }
 
-// The brief on the project card: read-only summary
+// The brief on the project page: read-only summary
 function ProjectBrief({ project, client, onEdit }) {
   const sections = briefSections(project);
   const filled = sections.filter(s => project[s.field] || sectionFiles(project, s.id).length);
   const template = (client?.assets || []).filter(a => a.asset_type === 'floor_plan_template');
   return (
-    <div className="p-3 sm:p-4 border-t bg-amber-50 text-sm">
-      <div className="flex justify-between items-center mb-2"><h4 className="font-medium">Brief</h4><button onClick={onEdit} className="text-purple-600 text-xs font-medium">{filled.length ? 'Edit brief' : '+ Add brief'}</button></div>
-      {!filled.length ? <p className="text-gray-400 text-xs italic">No brief yet</p> : (
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs text-gray-700">
-          {filled.map(s => <div key={s.id} className="min-w-0"><p className="font-medium text-gray-500">{s.label}</p>{project[s.field] && <p className="whitespace-pre-wrap">{project[s.field]}</p>}<FileChips files={sectionFiles(project, s.id)} /></div>)}
+    <Card title="Brief" action={filled.length ? 'Edit' : '+ Add'} onAction={onEdit}>
+      {!filled.length ? <p className="text-gray-400 text-sm">No brief yet</p> : (
+        <div className="space-y-3 text-sm">
+          {filled.map(s => <div key={s.id} className="min-w-0"><p className="text-xs font-medium text-gray-500">{s.label}</p>{project[s.field] && <p className="whitespace-pre-wrap text-gray-800">{project[s.field]}</p>}<FileChips files={sectionFiles(project, s.id)} /></div>)}
         </div>
       )}
-      {needsFloorPlan(project) && <p className="text-xs text-gray-500 mt-2">📐 Client floor plan template: {template.length ? template.map(t => <a key={t.id} href={t.url} target="_blank" rel="noopener noreferrer" className="text-purple-700 hover:underline mr-2">{t.name}</a>) : <span className="italic">none on file (add it on the client)</span>}</p>}
-    </div>
+      {needsFloorPlan(project) && <p className="text-xs text-gray-500 mt-3 pt-3 border-t">📐 Client floor plan template: {template.length ? template.map(t => <a key={t.id} href={t.url} target="_blank" rel="noopener noreferrer" className="text-purple-700 hover:underline mr-2">{t.name}</a>) : <span className="italic">none on file (add it on the client)</span>}</p>}
+    </Card>
   );
 }
 
 function BriefModal({ project, onClose, onSave, onAddFiles, onRemoveFile }) {
   const sections = briefSections(project);
-  const [form, setForm] = useState({ editor_due_at: project.editor_due_at, brief_music: project.brief_music || '', brief_notes: project.brief_notes || '', brief_floor_plan: project.brief_floor_plan || '' });
+  const [form, setForm] = useState({ brief_music: project.brief_music || '', brief_notes: project.brief_notes || '', brief_floor_plan: project.brief_floor_plan || '' });
   const [busy, setBusy] = useState(false);
   const [uploading, setUploading] = useState(null);
   const save = async () => {
     setBusy(true);
-    const updates = { editor_due_at: form.editor_due_at };
+    const updates = {};
     sections.forEach(s => { updates[s.field] = form[s.field].trim() || null; });
     await onSave(updates);
   };
   return <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"><div className="bg-white rounded-2xl max-w-lg w-full max-h-[90vh] overflow-auto"><div className="p-4 border-b flex justify-between"><h2 className="text-lg font-bold">Brief: {project.name}</h2><button onClick={onClose} className="text-2xl text-gray-400">&times;</button></div><div className="p-4 space-y-4">
-    <div><label className="block text-sm font-medium mb-1">Editor due (date + time)</label><EditorDueInput value={form.editor_due_at} onChange={v => setForm(f => ({ ...f, editor_due_at: v }))} /></div>
     {sections.map(s => {
       const inputId = `brief-${project.id}-${s.id}`;
       return (
@@ -1567,7 +1732,7 @@ function BriefModal({ project, onClose, onSave, onAddFiles, onRemoveFile }) {
       );
     })}
     {!sections.some(s => s.id === 'floor_plan') && <p className="text-xs text-gray-400">Floor plan instructions appear here when the project includes a floor plan or site plan.</p>}
-    <p className="text-xs text-gray-400">Attached files save straight away. Press Save for the text and editor due.</p>
+    <p className="text-xs text-gray-400">Attached files save straight away. Press Save for the text.</p>
     <button disabled={busy} onClick={save} className="w-full bg-purple-600 text-white py-3 rounded-lg font-medium disabled:opacity-50">{busy ? 'Saving...' : 'Save'}</button>
   </div></div></div>;
 }
