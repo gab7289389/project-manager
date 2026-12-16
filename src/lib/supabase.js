@@ -310,6 +310,7 @@ export const getProjects = async () => {
       client:clients!projects_client_id_fkey(*),
       tasks(*),
       assignments:project_assignments(*),
+      files:project_files(*),
       revisions(*)
     `)
     .order('due_date');
@@ -513,4 +514,15 @@ export const deleteFile = async (fileUrl) => {
     const { error } = await supabase.storage.from('project-files').remove([path]);
     if (error) throw error;
   }
+};
+
+// Raw files and brief files, one row each, grouped by editor (photos, video, floor_plan)
+export const addProjectFile = async (row) => {
+  const { data, error } = await supabase.from('project_files').insert(row).select().single();
+  if (error) throw error;
+  return data;
+};
+export const deleteProjectFile = async (id) => {
+  const { error } = await supabase.from('project_files').delete().eq('id', id);
+  if (error) throw error;
 };

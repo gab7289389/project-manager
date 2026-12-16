@@ -643,20 +643,50 @@ function AdminPortal({ currentUserId, packages, setPackages, workers, clients, s
     } catch (e) { console.error(e); alert('Could not save the people: ' + e.message); await refreshData(); }
   };
 
-  // Brief attachments: upload, then save the list on the project
-  const addBriefFiles = async (project, files, section = 'notes') => {
-    const added = [];
+  // Mark tasks done (or not) and keep the project status right
+  const setTasksDone = async (project, ids, value) => {
+    if (!ids.length) return;
+    const newTasks = project.tasks.map(t => ids.includes(t.id) ? { ...t, completed: value } : t);
     try {
-      for (const f of Array.from(files)) {
-        const { fileName, fileUrl } = await db.uploadFile(`${project.id}/brief`, f);
-        added.push({ name: fileName, url: fileUrl, size: f.size, section });
-      }
-    } catch (e) { alert('Upload failed: ' + e.message); }
-    if (added.length) await updateProject(project.id, { brief_attachments: [...(project.brief_attachments || []), ...added] });
+      await Promise.all(ids.map(id => db.updateTask(id, { completed: value })));
+      await applyTaskChange(project, newTasks);
+    } catch (e) { console.error(e); await refreshData(); }
   };
-  const removeBriefFile = async (project, file) => {
-    await updateProject(project.id, { brief_attachments: (project.brief_attachments || []).filter(a => a.url !== file.url) });
-    db.deleteFile(file.url).catch(console.error);
+
+  // Raw files and brief reference files for one editor (photos, video, floor_plan)
+  const [groupProgress, setGroupProgress] = useState({});
+  const addGroupFiles = async (projectId, group, purpose, files) => {
+    const list = Array.from(files);
+    const key = `${projectId}-${group}-${purpose}`;
+    let added = 0;
+    for (let i = 0; i < list.length; i++) {
+      const f = list[i];
+      setGroupProgress(prev => ({ ...prev, [key]: { current: i + 1, total: list.length, percent: 0 } }));
+      try {
+        const { fileName, fileUrl } = await db.uploadFile(`${projectId}/${purpose}/${group}`, f, (percent) => setGroupProgress(prev => ({ ...prev, [key]: { current: i + 1, total: list.length, percent } })));
+        const row = await db.addProjectFile({ project_id: projectId, work_group: group, purpose, name: fileName, url: fileUrl, size: f.size });
+        setProjects(prev => prev.map(p => p.id === projectId ? { ...p, files: [...(p.files || []), row] } : p));
+        added++;
+      } catch (e) { alert(`Could not upload ${f.name}: ${e.message}`); }
+    }
+    setGroupProgress(prev => { const { [key]: _, ...rest } = prev; return rest; });
+    // Raw files are in: tick "handed to the editor" for this group's first-round tasks
+    if (purpose === 'raw' && added) {
+      setProjects(prev => {
+        const project = prev.find(p => p.id === projectId);
+        const ids = (project?.tasks || []).filter(t => t.is_editor_task && !t.revision_id && !t.completed && groupOf(t.text) === group).map(t => t.id);
+        if (ids.length) setTimeout(() => setTasksDone(project, ids, true), 0);
+        return prev;
+      });
+    }
+  };
+  const removeGroupFile = async (projectId, file) => {
+    setProjects(prev => prev.map(p => p.id === projectId ? { ...p, files: (p.files || []).filter(f => f.id !== file.id) } : p));
+    try { await db.deleteProjectFile(file.id); db.deleteFile(file.url).catch(console.error); } catch (e) { alert('Could not remove the file: ' + e.message); await refreshData(); }
+  };
+  const saveBrief = async (project, group, values) => {
+    const clean = Object.fromEntries(Object.entries(values).map(([k, v]) => [k, (v || '').trim()]).filter(([, v]) => v));
+    await updateProject(project.id, { briefs: { ...(project.briefs || {}), [group]: clean } });
   };
 
   // Optimistic project delete
@@ -718,7 +748,7 @@ function AdminPortal({ currentUserId, packages, setPackages, workers, clients, s
   };
 
   // Optimistic project create with double-tap prevention
-  const createProject = async (projectData, tasks, assignments = [], briefFiles = []) => {
+  const createProject = async (projectData, tasks, assignments = []) => {
     if (creatingProject) return; // Prevent double-tap
     setCreatingProject(true);
     
@@ -735,13 +765,6 @@ function AdminPortal({ currentUserId, packages, setPackages, workers, clients, s
     try {
       const created = await db.createProject(projectData, tasks);
       if (assignments.length) await db.setProjectAssignments(created.id, assignments);
-      // Brief files picked in the form upload once the project exists
-      const attached = [];
-      for (const { file, section } of briefFiles) {
-        try { const { fileName, fileUrl } = await db.uploadFile(`${created.id}/brief`, file); attached.push({ name: fileName, url: fileUrl, size: file.size, section }); }
-        catch (e) { alert(`Could not upload ${file.name}: ${e.message}`); }
-      }
-      if (attached.length) await db.updateProject(created.id, { brief_attachments: attached });
       await refreshData();
     } catch (e) { console.error(e); alert('Error'); await refreshData(); }
     finally { setCreatingProject(false); }
@@ -798,6 +821,10 @@ function AdminPortal({ currentUserId, packages, setPackages, workers, clients, s
             onUpload={(t, files) => handleFileUpload(openProject.id, t.id, files)}
             onRemoveFile={(t) => removeFile(openProject.id, t.id, t.file_url)}
             onManualComplete={(v) => setManuallyCompleted(openProject, v)}
+            groupProgress={groupProgress}
+            onGroupUpload={(g, purpose, files) => addGroupFiles(openProject.id, g, purpose, files)}
+            onGroupRemove={(f) => removeGroupFile(openProject.id, f)}
+            onSaveBrief={(g, values) => saveBrief(openProject, g, values)}
           />
         )}
         {tab === 'chat' && <div className="flex-1 flex items-center justify-center text-gray-400"><div className="text-center"><p className="text-4xl mb-2">💬</p><p>Chat coming soon</p></div></div>}
@@ -806,10 +833,9 @@ function AdminPortal({ currentUserId, packages, setPackages, workers, clients, s
         {tab === 'database' && <Database packages={packages} setPackages={setPackages} clients={clients} setClients={setClients} services={services} setServices={setServices} setSidebarOpen={setSidebarOpen} refreshData={refreshData} />}
       </main>
 
-      {modal?.type === 'addProject' && <ProjectFormModal clients={clients} services={services} packages={packages} workers={workers} onClose={() => setModal(null)} onSubmit={async (p, people, tasks, files) => { await createProject(p, tasks, people, files); setModal(null); }} />}
+      {modal?.type === 'addProject' && <ProjectFormModal clients={clients} services={services} packages={packages} workers={workers} onClose={() => setModal(null)} onSubmit={async (p, people, tasks) => { await createProject(p, tasks, people); setModal(null); }} />}
       {modal?.type === 'editProject' && (() => { const live = projects.find(p => p.id === modal.project.id) || modal.project; return <ProjectFormModal project={live} clients={clients} services={services} packages={packages} workers={workers} onClose={() => setModal(null)} onSubmit={async (u, people) => { await updateProject(live.id, u); const before = JSON.stringify((live.assignments || []).map(a => a.work_role + a.user_id).sort()); if (JSON.stringify(people.map(a => a.work_role + a.user_id).sort()) !== before) await saveAssignments(live.id, people); setModal(null); }} />; })()}
       {modal?.type === 'people' && <PeopleModal project={projects.find(p => p.id === modal.project.id) || modal.project} workers={workers} onClose={() => setModal(null)} onSave={async (list) => { await saveAssignments(modal.project.id, list); setModal(null); }} />}
-      {modal?.type === 'brief' && (() => { const live = projects.find(p => p.id === modal.project.id) || modal.project; return <BriefModal project={live} onClose={() => setModal(null)} onSave={async (u) => { await updateProject(live.id, u); setModal(null); }} onAddFiles={(files, section) => addBriefFiles(live, files, section)} onRemoveFile={f => removeBriefFile(live, f)} />; })()}
       {modal?.type === 'addRevision' && <AddRevisionModal serviceTypes={modal.serviceTypes} onClose={() => setModal(null)} onSave={async (d) => { await addRevision(modal.project.id, d); setModal(null); }} />}
       {modal?.type === 'editRevision' && <EditRevisionModal revision={modal.revision} serviceTypes={modal.serviceTypes} onClose={() => setModal(null)} onSave={async (d) => { await updateRevision(modal.revision.id, d); setModal(null); }} onDelete={async () => { await deleteRevision(modal.revision.id); setModal(null); }} />}
       {modal?.type === 'client' && <ClientModal client={clients.find(c => c.id === modal.client.id) || modal.client} setClients={setClients} onClose={() => setModal(null)} onSave={async (u) => { await saveClient(modal.client.id, u); setModal(null); }} />}
@@ -1376,9 +1402,6 @@ const STATUS_META = {
 const statusLabel = (p) => (p.status === 'completed' && p.manually_completed ? 'Completed (by hand)' : (STATUS_META[p.status] || STATUS_META.progress).label);
 const ROLE_SHORT = { shooter: 'Shooter', photo_editor: 'Photo editor', video_editor: 'Video editor', floor_plan_editor: 'Floor plans' };
 const initials = (name = '') => name.split(/[\s@._-]+/).filter(Boolean).slice(0, 2).map(s => s[0].toUpperCase()).join('') || '?';
-const hasFloorPlan = (list) => (list || []).some(x => /floor ?plan|site ?plan/i.test(x || ''));
-// Jobs worth showing for a project: hide floor plans unless one is booked (or someone is already on it)
-const rolesFor = (serviceList, assignments = []) => db.WORK_ROLES.filter(r => r.id !== 'floor_plan_editor' || hasFloorPlan(serviceList) || assignments.some(a => a.work_role === r.id));
 // "Tomorrow", "3 days", "2d overdue" for a plain date
 const dueText = (d) => (d ? formatDueDate(d) : '');
 
@@ -1467,14 +1490,16 @@ function DeliverableCard({ project, t, progress, onUpload, onRemove, onDelete })
   );
 }
 
-function ProjectView({ project, client, workerName, uploadProgress, onBack, onMenu, onModal, onToggleTask, onUpload, onRemoveFile, onManualComplete }) {
+function ProjectView({ project, client, workerName, uploadProgress, groupProgress, onBack, onMenu, onModal, onToggleTask, onUpload, onRemoveFile, onManualComplete, onGroupUpload, onGroupRemove, onSaveBrief }) {
   const meta = STATUS_META[project.status] || STATUS_META.progress;
   const editorTasks = project.tasks?.filter(t => t.is_editor_task) || [];
   const clientTasks = project.tasks?.filter(t => t.is_client_task) || [];
   const readyToSend = clientTasks.filter(t => t.file_url && t.file_url !== 'uploading' && !t.sent);
   const editorDone = editorTasks.filter(t => t.completed).length;
   const serviceTypes = project.service_types?.length ? project.service_types : getServiceTypesFromTasks(project.tasks);
-  const roles = rolesFor(project.services, project.assignments);
+  const roles = rolesForTasks((project.tasks || []).map(t => t.text), project.assignments);
+  const groups = projectGroups(project);
+  const peopleFor = (role) => (project.assignments || []).filter(a => a.work_role === role).map(a => workerName(a.user_id));
   const open = project.status !== 'completed';
   return (
     <div className="flex-1 overflow-auto">
@@ -1496,12 +1521,11 @@ function ProjectView({ project, client, workerName, uploadProgress, onBack, onMe
 
       <div className="p-3 sm:p-6 grid grid-cols-1 lg:grid-cols-3 gap-4 items-start">
         <div className="lg:col-span-2 space-y-4">
-          <Card title={`Editing ${editorTasks.length ? `(${editorDone}/${editorTasks.length} done)` : ''}`} action="+ Add task" onAction={() => onModal({ type: 'addTask', project })}>
-            {editorTasks.length > 0 && <div className="h-1.5 bg-gray-100 rounded-full overflow-hidden mb-3"><div className="h-full bg-green-500" style={{ width: `${Math.round(editorDone / editorTasks.length * 100)}%` }} /></div>}
-            <div className="divide-y">
-              {editorTasks.map(t => <div key={t.id} className="flex items-center gap-2 py-2"><label className="flex items-center gap-3 flex-1 cursor-pointer text-sm"><input type="checkbox" checked={t.completed} onChange={() => onToggleTask(t)} className="w-4 h-4 accent-purple-600" /><span className={t.completed ? 'line-through text-gray-400' : ''}>{t.text.replace(/^Submit /, '').replace(/ to editor$/, '')}</span></label><button title="Delete task" onClick={() => onModal({ type: 'deleteTask', project, task: t })} className="text-gray-300 hover:text-red-500 text-sm px-1">🗑️</button></div>)}
+          <Card title="Raw files and briefs" action="+ Add task" onAction={() => onModal({ type: 'addTask', project })}>
+            <div className="space-y-4">
+              {groups.map(g => <WorkGroup key={g.id} project={project} group={g} client={client} people={peopleFor(g.role)} progress={groupProgress} onUpload={(gid, purpose, files) => onGroupUpload(gid, purpose, files)} onRemoveFile={onGroupRemove} onToggleTask={onToggleTask} onSaveBrief={onSaveBrief} onAssign={() => onModal({ type: 'people', project })} />)}
             </div>
-            {!editorTasks.length && <p className="text-gray-400 text-sm">No editing tasks</p>}
+            {!groups.length && <p className="text-gray-400 text-sm">Nothing for the editors on this job. Use "+ Add task" to add a service.</p>}
           </Card>
 
           <Card title="Deliver to client">
@@ -1536,7 +1560,6 @@ function ProjectView({ project, client, workerName, uploadProgress, onBack, onMe
             </div>
           </Card>
 
-          <ProjectBrief project={project} client={client} onEdit={() => onModal({ type: 'brief', project })} />
 
           <Card title="Client" action={client ? 'Edit client' : null} onAction={() => onModal({ type: 'client', client })}>
             {client ? <div className="text-sm space-y-1.5">
@@ -1578,19 +1601,18 @@ function ProjectFormModal({ project, clients, services, packages, workers, onClo
     packages: startPackages,
     extras: (project?.services || []).filter(s => !servicesFor(startPackages, [], packages).includes(s)),
     people: (project?.assignments || []).map(a => ({ user_id: a.user_id, work_role: a.work_role })),
-    brief_music: '', brief_notes: '', brief_floor_plan: '',
-    briefFiles: []
   });
   const [busy, setBusy] = useState(false);
   const [tried, setTried] = useState(false);
   const set = (k, v) => setForm(f => ({ ...f, [k]: v }));
   const fromPackages = servicesFor(form.packages, [], packages);
   const allServices = servicesFor(form.packages, form.extras, packages);
-  const floorPlan = hasFloorPlan(allServices);
   const client = clients.find(c => c.id === form.client_id);
   // Tasks a new project gets (a site plan replaces the client floor plan upload)
   const hasSitePlan = allServices.some(sn => services.find(s => s.name === sn)?.tasks.some(t => t.toLowerCase().includes('site plan')));
-  const previewTasks = allServices.flatMap(sn => services.find(s => s.name === sn)?.tasks || []).filter(t => !(hasSitePlan && t.toLowerCase().includes('floor plan') && t.toLowerCase().includes('client')));
+  const previewTasks = splitWebPrint(allServices.flatMap(sn => services.find(s => s.name === sn)?.tasks || []).filter(t => !(hasSitePlan && t.toLowerCase().includes('floor plan') && t.toLowerCase().includes('client'))));
+  const roleTasks = editing && !allServices.length ? (project.tasks || []).map(t => t.text) : previewTasks;
+  const roles = rolesForTasks(roleTasks, form.people);
   const missing = [!form.name.trim() && 'property / project name', !form.client_id && 'client', !allServices.length && 'what\'s booked', !form.due_date && 'client due date'].filter(Boolean);
   const toggleService = (name) => set('extras', form.extras.includes(name) ? form.extras.filter(x => x !== name) : [...form.extras, name]);
   const submit = async () => {
@@ -1598,16 +1620,14 @@ function ProjectFormModal({ project, clients, services, packages, workers, onClo
     if (missing.length) return;
     setBusy(true);
     const base = { name: form.name.trim(), client_id: form.client_id, shoot_date: form.shoot_date || today, due_date: form.due_date, editor_due_at: form.editor_due_at, packages: form.packages, services: allServices };
-    const people = form.people.filter(a => rolesFor(allServices, form.people).some(r => r.id === a.work_role));
+    const people = form.people.filter(a => roles.some(r => r.id === a.work_role));
     try {
       if (editing) { await onSubmit(base, people); return; }
       const serviceTypes = [...new Set(previewTasks.map(t => t.match(/Submit (.+?) to (editor|client)/i)?.[1]).filter(Boolean))];
       const tasks = previewTasks.map(tt => ({ text: tt, is_editor_task: tt.toLowerCase().includes('editor'), is_client_task: tt.toLowerCase().includes('client') }));
-      const brief = { brief_music: form.brief_music.trim() || null, brief_notes: form.brief_notes.trim() || null, brief_floor_plan: floorPlan ? (form.brief_floor_plan.trim() || null) : null };
-      await onSubmit({ ...base, ...brief, service_types: serviceTypes }, people, tasks, form.briefFiles.filter(f => f.section !== 'floor_plan' || floorPlan));
+      await onSubmit({ ...base, service_types: serviceTypes }, people, tasks);
     } finally { setBusy(false); }
   };
-  const briefSectionsNew = BRIEF_SECTIONS.filter(s => s.id !== 'floor_plan' || floorPlan);
   return (
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-0 sm:p-4">
       <div className="bg-white sm:rounded-2xl max-w-2xl w-full h-full sm:h-auto sm:max-h-[92vh] flex flex-col">
@@ -1637,25 +1657,9 @@ function ProjectFormModal({ project, clients, services, packages, workers, onClo
           </FormSection>
 
           <FormSection n={4} title="Who's on it">
-            <PeoplePicker workers={workers} roles={rolesFor(allServices, form.people)} value={form.people} onChange={v => set('people', v)} />
+            <PeoplePicker workers={workers} roles={roles} value={form.people} onChange={v => set('people', v)} />
           </FormSection>
 
-          {!editing && (
-            <FormSection n={5} title="Brief" hint="optional">
-              {briefSectionsNew.map(s => {
-                const files = form.briefFiles.filter(f => f.section === s.id);
-                const inputId = `new-brief-${s.id}`;
-                return (
-                  <div key={s.id}>
-                    <div className="flex justify-between items-end mb-1"><label className="text-sm text-gray-600">{s.label}</label><button type="button" onClick={() => document.getElementById(inputId).click()} className="text-xs text-purple-600">+ Attach files</button><input id={inputId} type="file" multiple className="hidden" onChange={e => { const list = Array.from(e.target.files || []); set('briefFiles', [...form.briefFiles, ...list.map(file => ({ file, section: s.id }))]); e.target.value = ''; }} /></div>
-                    <textarea value={form[s.field]} onChange={e => set(s.field, e.target.value)} rows={2} placeholder={s.placeholder} className="w-full border rounded-lg px-3 py-2 text-sm" />
-                    {files.length > 0 && <div className="flex flex-wrap gap-1.5 mt-1">{files.map((f, i) => <span key={i} className="inline-flex items-center gap-1 bg-gray-50 border rounded-full px-2 py-0.5 text-xs">📎 {f.file.name}<button type="button" onClick={() => set('briefFiles', form.briefFiles.filter(x => x !== f))} className="text-gray-400 hover:text-red-500">&times;</button></span>)}</div>}
-                  </div>
-                );
-              })}
-              {!floorPlan && <p className="text-xs text-gray-400">Floor plan instructions show up here when a floor plan is booked.</p>}
-            </FormSection>
-          )}
         </div>
         <div className="px-5 py-3 border-t bg-gray-50 sm:rounded-b-2xl flex items-center gap-3">
           <p className="flex-1 text-xs text-red-600">{tried && missing.length ? `Still needed: ${missing.join(', ')}` : ''}</p>
@@ -1671,70 +1675,96 @@ function PeopleModal({ project, workers, onClose, onSave }) {
   const [people, setPeople] = useState((project.assignments || []).map(a => ({ user_id: a.user_id, work_role: a.work_role })));
   const [busy, setBusy] = useState(false);
   return <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"><div className="bg-white rounded-2xl max-w-lg w-full max-h-[90vh] overflow-auto"><div className="p-4 border-b flex justify-between"><h2 className="text-lg font-bold">People on {project.name}</h2><button onClick={onClose} className="text-2xl text-gray-400">&times;</button></div><div className="p-4 space-y-4">
-    <PeoplePicker workers={workers} roles={rolesFor(project.services, project.assignments)} value={people} onChange={setPeople} />
+    <PeoplePicker workers={workers} roles={rolesForTasks((project.tasks || []).map(t => t.text), project.assignments)} value={people} onChange={setPeople} />
     <p className="text-xs text-gray-400">Add people (and the jobs they do) on the Team page.</p>
     <button disabled={busy} onClick={async () => { setBusy(true); await onSave(people); }} className="w-full bg-purple-600 text-white py-3 rounded-lg font-medium disabled:opacity-50">{busy ? 'Saving...' : 'Save'}</button>
   </div></div></div>;
 }
 
-// Does this project include a floor plan or site plan?
-const needsFloorPlan = (project) => [...(project.services || []), ...(project.tasks || []).map(t => t.text)].some(x => /floor ?plan|site ?plan/i.test(x || ''));
-const BRIEF_SECTIONS = [
-  { id: 'music', label: '🎵 Music', field: 'brief_music', placeholder: 'Track name or link, mood. Or attach the track.' },
-  { id: 'notes', label: '📝 Notes', field: 'brief_notes', placeholder: 'Anything the shooter or editors need to know' },
-  { id: 'floor_plan', label: '📐 Floor plan', field: 'brief_floor_plan', placeholder: 'e.g. Label the alfresco, leave out the shed. Attach building plans, scans or sketches.' }
+// ---------- Raw files and briefs, one block per editor ----------
+// Which editor a task belongs to, from its wording ("Submit Listing Video to editor" -> video)
+const WORK_GROUPS = [
+  { id: 'photos', label: 'Photos', role: 'photo_editor', raw: 'Raw photos', rawHint: 'Every photo from the shoot, drone photos included',
+    fields: [{ key: 'notes', label: 'Brief for the photo editor', placeholder: 'e.g. Sky replacement on the front, remove the bins, warm interiors' }] },
+  { id: 'video', label: 'Video', role: 'video_editor', raw: 'Raw footage', rawHint: 'One upload for every video on this job (listing video, social promo and so on)',
+    fields: [{ key: 'music', label: 'Music', placeholder: 'Track name or link, or attach it below' }, { key: 'notes', label: 'Brief for the video editor', placeholder: 'e.g. Open on the drone shot, 60 seconds, agent intro at the end' }] },
+  { id: 'floor_plan', label: 'Floor plan', role: 'floor_plan_editor', raw: 'Source files', rawHint: 'Building plans, scans, sketches or drone photos',
+    fields: [{ key: 'notes', label: 'Floor plan instructions', placeholder: 'e.g. Label the alfresco, leave out the shed' }] }
 ];
-const briefSections = (project) => BRIEF_SECTIONS.filter(s => s.id !== 'floor_plan' || needsFloorPlan(project) || project.brief_floor_plan);
-const sectionFiles = (project, id) => (project.brief_attachments || []).filter(a => (a.section || 'notes') === id);
+const groupOf = (text = '') => (/floor ?plan|site ?plan/i.test(text) ? 'floor_plan' : /photo|\bvs\b|virtual staging|marker/i.test(text) ? 'photos' : 'video');
+const editorTaskLabel = (t) => t.text.replace(/^Submit /, '').replace(/ to editor$/i, '');
+// Editor groups a list of task texts needs, in a fixed order
+const groupsForTasks = (texts) => { const ids = new Set(texts.filter(t => /to editor$/i.test(t)).map(groupOf)); return WORK_GROUPS.filter(g => ids.has(g.id)); };
+const projectGroups = (project) => { const ids = new Set([...(project.tasks || []).filter(t => t.is_editor_task).map(t => groupOf(t.text)), ...(project.files || []).map(f => f.work_group)]); return WORK_GROUPS.filter(g => ids.has(g.id)); };
+// Jobs worth offering: always the shooter, plus the editors this work needs (or anyone already on it)
+const rolesForTasks = (texts, assignments = []) => {
+  const needed = groupsForTasks(texts).map(g => g.role);
+  if (!texts.length) return db.WORK_ROLES;
+  return db.WORK_ROLES.filter(r => r.id === 'shooter' || needed.includes(r.id) || assignments.some(a => a.work_role === r.id));
+};
+// Photo deliveries get separate Web and Print upload boxes
+const splitWebPrint = (texts) => texts.flatMap(t => {
+  const m = /^Submit (.+?) to client$/i.exec(t);
+  if (!m || groupOf(m[1]) !== 'photos' || !/photo/i.test(m[1]) || /\((web|print)\)/i.test(m[1])) return [t];
+  return [`Submit ${m[1]} (Web) to client`, `Submit ${m[1]} (Print) to client`];
+});
+const fileSize = (b) => (!b ? '' : b > 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b > 1e6 ? `${Math.round(b / 1e6)} MB` : `${Math.max(1, Math.round(b / 1e3))} KB`);
+
+function DropZone({ id, label, busy, onFiles }) {
+  return (
+    <div
+      className={`border-2 border-dashed rounded-lg p-3 text-center text-sm cursor-pointer transition-colors ${busy ? 'border-blue-300 bg-blue-50 text-blue-700' : 'border-gray-200 text-gray-500 hover:border-purple-400 hover:bg-purple-50/40'}`}
+      onDragOver={e => e.preventDefault()}
+      onDrop={e => { e.preventDefault(); if (!busy && e.dataTransfer.files?.length) onFiles(e.dataTransfer.files); }}
+      onClick={() => !busy && document.getElementById(id).click()}
+    >
+      {busy || label}
+      <input id={id} type="file" multiple className="hidden" onChange={e => { if (e.target.files?.length) onFiles(e.target.files); e.target.value = ''; }} />
+    </div>
+  );
+}
+
+function WorkGroup({ project, group, client, people, progress, onUpload, onRemoveFile, onToggleTask, onSaveBrief, onAssign }) {
+  const tasks = (project.tasks || []).filter(t => t.is_editor_task && groupOf(t.text) === group.id);
+  const raw = (project.files || []).filter(f => f.work_group === group.id && f.purpose === 'raw');
+  const refs = (project.files || []).filter(f => f.work_group === group.id && f.purpose === 'brief');
+  const saved = project.briefs?.[group.id] || {};
+  const [brief, setBrief] = useState(saved);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => { setBrief(project.briefs?.[group.id] || {}); }, [project.id, JSON.stringify(project.briefs?.[group.id] || {})]);
+  const dirty = group.fields.some(f => (brief[f.key] || '') !== (saved[f.key] || ''));
+  const allDone = tasks.length > 0 && tasks.every(t => t.completed);
+  const template = group.id === 'floor_plan' ? (client?.assets || []).filter(a => a.asset_type === 'floor_plan_template') : [];
+  const busy = (purpose) => { const p = progress[`${project.id}-${group.id}-${purpose}`]; return p ? `Uploading ${p.current} of ${p.total}… ${p.percent}%` : null; };
+  return (
+    <div className="border rounded-xl overflow-hidden">
+      <div className="flex flex-wrap items-center gap-2 px-4 py-2.5 bg-gray-50 border-b">
+        <h4 className="font-semibold text-sm">{group.label}</h4>
+        <span className="text-xs text-gray-500">{people.length ? people.join(', ') : <button onClick={onAssign} className="text-amber-700">No {group.label.toLowerCase()} editor yet</button>}</span>
+        <span className={`ml-auto text-xs px-2 py-0.5 rounded-full ${allDone ? 'bg-green-50 text-green-700' : raw.length ? 'bg-blue-50 text-blue-700' : 'bg-gray-100 text-gray-500'}`}>{allDone ? '✓ Raw files in' : raw.length ? `${raw.length} raw file${raw.length > 1 ? 's' : ''}` : 'Waiting for raw files'}</span>
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 p-4">
+        <div className="space-y-2 min-w-0">
+          <p className="text-sm font-medium">{group.raw} <span className="font-normal text-xs text-gray-400">{group.rawHint}</span></p>
+          <DropZone id={`raw-${project.id}-${group.id}`} label="Drop raw files or click to upload" busy={busy('raw')} onFiles={files => onUpload(group.id, 'raw', files)} />
+          {raw.length > 0 && <ul className="text-xs divide-y border rounded-lg">{raw.map(f => <li key={f.id} className="flex items-center gap-2 px-2 py-1.5"><a href={f.url} target="_blank" rel="noopener noreferrer" className="flex-1 truncate text-purple-700 hover:underline">{f.name}</a><span className="text-gray-400">{fileSize(f.size)}</span><button title="Remove" onClick={() => { if (confirm(`Remove ${f.name}?`)) onRemoveFile(f); }} className="text-gray-300 hover:text-red-500">&times;</button></li>)}</ul>}
+          {tasks.length > 0 && <div className="pt-1 space-y-1">{tasks.map(t => <label key={t.id} className="flex items-center gap-2 text-xs text-gray-600 cursor-pointer"><input type="checkbox" checked={t.completed} onChange={() => onToggleTask(t)} className="w-3.5 h-3.5 accent-purple-600" /><span className={t.completed ? 'line-through text-gray-400' : ''}>{editorTaskLabel(t)} handed to the editor</span></label>)}<p className="text-[11px] text-gray-400">Ticked automatically when raw files are uploaded.</p></div>}
+        </div>
+        <div className="space-y-2 min-w-0">
+          {group.fields.map(f => <div key={f.key}><label className="block text-sm font-medium mb-1">{f.label}</label><textarea value={brief[f.key] || ''} onChange={e => setBrief({ ...brief, [f.key]: e.target.value })} rows={f.key === 'music' ? 1 : 3} placeholder={f.placeholder} className="w-full border rounded-lg px-3 py-2 text-sm" /></div>)}
+          {dirty && <button disabled={saving} onClick={async () => { setSaving(true); await onSaveBrief(group.id, brief); setSaving(false); }} className="bg-purple-600 text-white text-xs px-3 py-1.5 rounded-lg disabled:opacity-50">{saving ? 'Saving…' : 'Save brief'}</button>}
+          <div className="flex items-center justify-between"><span className="text-xs text-gray-500">Reference files</span><button onClick={() => document.getElementById(`ref-${project.id}-${group.id}`).click()} className="text-xs text-purple-600">{busy('brief') || '+ Attach'}</button><input id={`ref-${project.id}-${group.id}`} type="file" multiple className="hidden" onChange={e => { if (e.target.files?.length) onUpload(group.id, 'brief', e.target.files); e.target.value = ''; }} /></div>
+          <FileChips files={refs} onRemove={onRemoveFile} />
+          {group.id === 'floor_plan' && <p className="text-xs text-gray-500">📐 Client template: {template.length ? template.map(t => <a key={t.id} href={t.url} target="_blank" rel="noopener noreferrer" className="text-purple-700 hover:underline mr-2">{t.name}</a>) : <span className="italic">none on file (add it on the client)</span>}</p>}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 function FileChips({ files, onRemove }) {
   if (!files.length) return null;
   return <div className="flex flex-wrap gap-1.5 mt-1">{files.map(f => <span key={f.url} className="inline-flex items-center gap-1 bg-white border rounded-full px-2 py-0.5 text-xs max-w-full"><a href={f.url} target="_blank" rel="noopener noreferrer" className="text-purple-700 hover:underline truncate">📎 {f.name}</a>{onRemove && <button title="Remove" onClick={() => { if (confirm(`Remove ${f.name}?`)) onRemove(f); }} className="text-gray-400 hover:text-red-500">&times;</button>}</span>)}</div>;
-}
-
-// The brief on the project page: read-only summary
-function ProjectBrief({ project, client, onEdit }) {
-  const sections = briefSections(project);
-  const filled = sections.filter(s => project[s.field] || sectionFiles(project, s.id).length);
-  const template = (client?.assets || []).filter(a => a.asset_type === 'floor_plan_template');
-  return (
-    <Card title="Brief" action={filled.length ? 'Edit' : '+ Add'} onAction={onEdit}>
-      {!filled.length ? <p className="text-gray-400 text-sm">No brief yet</p> : (
-        <div className="space-y-3 text-sm">
-          {filled.map(s => <div key={s.id} className="min-w-0"><p className="text-xs font-medium text-gray-500">{s.label}</p>{project[s.field] && <p className="whitespace-pre-wrap text-gray-800">{project[s.field]}</p>}<FileChips files={sectionFiles(project, s.id)} /></div>)}
-        </div>
-      )}
-      {needsFloorPlan(project) && <p className="text-xs text-gray-500 mt-3 pt-3 border-t">📐 Client floor plan template: {template.length ? template.map(t => <a key={t.id} href={t.url} target="_blank" rel="noopener noreferrer" className="text-purple-700 hover:underline mr-2">{t.name}</a>) : <span className="italic">none on file (add it on the client)</span>}</p>}
-    </Card>
-  );
-}
-
-function BriefModal({ project, onClose, onSave, onAddFiles, onRemoveFile }) {
-  const sections = briefSections(project);
-  const [form, setForm] = useState({ brief_music: project.brief_music || '', brief_notes: project.brief_notes || '', brief_floor_plan: project.brief_floor_plan || '' });
-  const [busy, setBusy] = useState(false);
-  const [uploading, setUploading] = useState(null);
-  const save = async () => {
-    setBusy(true);
-    const updates = {};
-    sections.forEach(s => { updates[s.field] = form[s.field].trim() || null; });
-    await onSave(updates);
-  };
-  return <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"><div className="bg-white rounded-2xl max-w-lg w-full max-h-[90vh] overflow-auto"><div className="p-4 border-b flex justify-between"><h2 className="text-lg font-bold">Brief: {project.name}</h2><button onClick={onClose} className="text-2xl text-gray-400">&times;</button></div><div className="p-4 space-y-4">
-    {sections.map(s => {
-      const inputId = `brief-${project.id}-${s.id}`;
-      return (
-        <div key={s.id}>
-          <div className="flex justify-between items-end mb-1"><label className="block text-sm font-medium">{s.label}</label><button type="button" disabled={!!uploading} onClick={() => document.getElementById(inputId).click()} className="text-xs text-purple-600 disabled:opacity-50">{uploading === s.id ? 'Uploading...' : '+ Attach files'}</button><input id={inputId} type="file" multiple className="hidden" onChange={async e => { const list = e.target.files; if (!list?.length) return; setUploading(s.id); await onAddFiles(list, s.id); setUploading(null); e.target.value = ''; }} /></div>
-          <textarea value={form[s.field]} onChange={e => setForm({ ...form, [s.field]: e.target.value })} rows={s.id === 'notes' ? 4 : 2} placeholder={s.placeholder} className="w-full border rounded-lg px-3 py-2 text-sm" />
-          <FileChips files={sectionFiles(project, s.id)} onRemove={onRemoveFile} />
-        </div>
-      );
-    })}
-    {!sections.some(s => s.id === 'floor_plan') && <p className="text-xs text-gray-400">Floor plan instructions appear here when the project includes a floor plan or site plan.</p>}
-    <p className="text-xs text-gray-400">Attached files save straight away. Press Save for the text.</p>
-    <button disabled={busy} onClick={save} className="w-full bg-purple-600 text-white py-3 rounded-lg font-medium disabled:opacity-50">{busy ? 'Saving...' : 'Save'}</button>
-  </div></div></div>;
 }
 
 function AddRevisionModal({ serviceTypes, onClose, onSave }) {
@@ -1800,7 +1830,7 @@ function AddTaskModal({ project, services, onClose, onSave }) {
     let newServices = [];
     if (mode === 'service') {
       if (!serviceTasks.length) { alert('Pick a service'); return; }
-      tasks = serviceTasks.map(toTask);
+      tasks = splitWebPrint(serviceTasks).map(toTask);
       newServices = [serviceName];
     } else {
       const name = custom.text.trim();
@@ -1812,7 +1842,7 @@ function AddTaskModal({ project, services, onClose, onSave }) {
     setSaving(true);
     try { await onSave(tasks, newServices); } finally { setSaving(false); }
   };
-  const preview = mode === 'service' ? serviceTasks : custom.text.trim() ? (custom.kind === 'both' ? [`Submit ${custom.text.trim()} to editor`, `Submit ${custom.text.trim()} to client`] : [`Submit ${custom.text.trim()} to ${custom.kind}`]) : [];
+  const preview = mode === 'service' ? splitWebPrint(serviceTasks) : custom.text.trim() ? (custom.kind === 'both' ? [`Submit ${custom.text.trim()} to editor`, `Submit ${custom.text.trim()} to client`] : [`Submit ${custom.text.trim()} to ${custom.kind}`]) : [];
   return (
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"><div className="bg-white rounded-2xl max-w-md w-full max-h-[90vh] overflow-auto">
       <div className="p-4 border-b flex justify-between"><h2 className="text-lg font-bold">Add task to {project.name}</h2><button onClick={onClose} className="text-2xl text-gray-400">&times;</button></div>
